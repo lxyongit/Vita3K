@@ -109,7 +109,6 @@ public:
     QString sys_date_format;
     QString sys_time_format;
     QString ime_langs;
-    QString show_welcome_screen;
     QString warn_missing_firmware;
     QString confirm_exit_app;
     QString warn_admin_privileges;

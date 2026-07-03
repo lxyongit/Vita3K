@@ -84,6 +84,10 @@ class InstallForegroundService : Service() {
                 operationId = operationId,
                 path = intent.getStringExtra(InstallServiceController.EXTRA_PATH).orEmpty()
             )
+            InstallOperationType.MULTIPLE_FIRMWARE -> installMultipleFirmware(
+                operationId = operationId,
+                paths = intent.getStringArrayListExtra(InstallServiceController.EXTRA_PATHS).orEmpty()
+            )
             InstallOperationType.PKG -> installPkg(
                 operationId = operationId,
                 path = intent.getStringExtra(InstallServiceController.EXTRA_PATH).orEmpty(),
@@ -92,7 +96,14 @@ class InstallForegroundService : Service() {
             )
             InstallOperationType.ARCHIVE -> installArchive(
                 operationId = operationId,
-                path = intent.getStringExtra(InstallServiceController.EXTRA_PATH).orEmpty()
+                path = intent.getStringExtra(InstallServiceController.EXTRA_PATH).orEmpty(),
+                forceReinstall = intent.getBooleanExtra(InstallServiceController.EXTRA_FORCE_REINSTALL, true)
+            )
+            InstallOperationType.FIRMWARE_THEN_ARCHIVE -> installFirmwareThenArchive(
+                operationId = operationId,
+                firmwarePaths = intent.getStringArrayListExtra(InstallServiceController.EXTRA_PATHS).orEmpty(),
+                archivePath = intent.getStringExtra(InstallServiceController.EXTRA_PATH).orEmpty(),
+                forceReinstall = intent.getBooleanExtra(InstallServiceController.EXTRA_FORCE_REINSTALL, false)
             )
             InstallOperationType.ARCHIVE_FOLDER -> installArchiveFolder(
                 operationId = operationId,
@@ -134,6 +145,42 @@ class InstallForegroundService : Service() {
         }
     }
 
+    private suspend fun installMultipleFirmware(
+        operationId: Long,
+        paths: List<String>
+    ): InstallResult {
+        var lastSuccessVersion = ""
+        var failures = 0
+        paths.forEachIndexed { index, path ->
+            val stepBase = (index * 100) / paths.size
+            val stepSize = 100 / paths.size
+            val version = InstallRepository.installFirmware(path) { pct, _ ->
+                onProgress(operationId, stepBase + (pct * stepSize / 100), getString(R.string.install_status_firmware) + " (${index + 1}/${paths.size})")
+            }
+            if (version.isNotEmpty()) {
+                lastSuccessVersion = version
+            } else {
+                failures++
+            }
+        }
+        return if (failures == 0) {
+            InstallResult(
+                status = InstallResultStatus.SUCCESS,
+                message = getString(R.string.install_success_firmware, lastSuccessVersion)
+            )
+        } else if (failures < paths.size) {
+            InstallResult(
+                status = InstallResultStatus.PARTIAL,
+                message = getString(R.string.install_success_firmware, lastSuccessVersion)
+            )
+        } else {
+            InstallResult(
+                status = InstallResultStatus.ERROR,
+                message = getString(R.string.install_failed_firmware)
+            )
+        }
+    }
+
     private suspend fun installPkg(
         operationId: Long,
         path: String,
@@ -162,12 +209,21 @@ class InstallForegroundService : Service() {
         }
     }
 
-    private suspend fun installArchive(operationId: Long, path: String): InstallResult {
+    private suspend fun installArchive(
+        operationId: Long,
+        path: String,
+        forceReinstall: Boolean = true
+    ): InstallResult {
         val deleteOptions = sourceDeleteOptions(
             deleteOption(R.string.install_delete_archive_files, path)
         )
-        val success = InstallRepository.installArchive(path, forceReinstall = true) { pct, status ->
-            onProgress(operationId, pct, status)
+        var failureDetail = ""
+        val success = InstallRepository.installArchive(path, forceReinstall = forceReinstall) { pct, status ->
+            val progressStatus = status.ifBlank { getString(R.string.install_status_archive) }
+            if (isArchiveFailureDetail(progressStatus)) {
+                failureDetail = progressStatus
+            }
+            onProgress(operationId, pct, progressStatus)
         }
         return if (success) {
             InstallResult(
@@ -178,7 +234,75 @@ class InstallForegroundService : Service() {
         } else {
             InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_failed_archive),
+                message = archiveFailureMessage(failureDetail),
+                deleteOptions = deleteOptions
+            )
+        }
+    }
+
+    private suspend fun installFirmwareThenArchive(
+        operationId: Long,
+        firmwarePaths: List<String>,
+        archivePath: String,
+        forceReinstall: Boolean
+    ): InstallResult {
+        if (firmwarePaths.isEmpty() || archivePath.isBlank()) {
+            return InstallResult(
+                status = InstallResultStatus.ERROR,
+                message = getString(R.string.install_error_generic, "missing install files")
+            )
+        }
+
+        val deleteOptions = sourceDeleteOptions(
+            deleteOption(R.string.install_delete_firmware_file, firmwarePaths),
+            deleteOption(R.string.install_delete_archive_files, archivePath)
+        )
+        val totalSteps = firmwarePaths.size + 1
+
+        firmwarePaths.forEachIndexed { index, path ->
+            val firmwareName = File(path).name.ifBlank { path }
+            val stepStatus = "${getString(R.string.install_status_firmware)} (${index + 1}/${firmwarePaths.size}) $firmwareName"
+            InstallServiceController.updateProgress(operationId, ((index * 100f) / totalSteps).toInt(), stepStatus)
+            val version = InstallRepository.installFirmware(path) { pct, status ->
+                val overall = ((index + (pct / 100f)) / totalSteps.toFloat()) * 100f
+                onProgress(operationId, overall.toInt(), status.ifBlank { stepStatus })
+            }
+            if (version.isEmpty()) {
+                return InstallResult(
+                    status = InstallResultStatus.ERROR,
+                    message = getString(R.string.install_failed_firmware),
+                    deleteOptions = deleteOptions
+                )
+            }
+        }
+
+        val archiveName = File(archivePath).name.ifBlank { archivePath }
+        val archiveStatus = "${getString(R.string.install_status_archive)} $archiveName"
+        InstallServiceController.updateProgress(
+            operationId,
+            ((firmwarePaths.size * 100f) / totalSteps).toInt(),
+            archiveStatus
+        )
+        var failureDetail = ""
+        val success = InstallRepository.installArchive(archivePath, forceReinstall = forceReinstall) { pct, status ->
+            val overall = ((firmwarePaths.size + (pct / 100f)) / totalSteps.toFloat()) * 100f
+            val progressStatus = status.ifBlank { archiveStatus }
+            if (isArchiveFailureDetail(progressStatus)) {
+                failureDetail = progressStatus
+            }
+            onProgress(operationId, overall.toInt(), progressStatus)
+        }
+
+        return if (success) {
+            InstallResult(
+                status = InstallResultStatus.SUCCESS,
+                message = getString(R.string.install_success_archive),
+                deleteOptions = deleteOptions
+            )
+        } else {
+            InstallResult(
+                status = InstallResultStatus.ERROR,
+                message = archiveFailureMessage(failureDetail),
                 deleteOptions = deleteOptions
             )
         }
@@ -197,6 +321,7 @@ class InstallForegroundService : Service() {
         )
         val total = paths.size
         var successCount = 0
+        val failureDetails = mutableListOf<String>()
 
         paths.forEachIndexed { index, path ->
             val archiveName = File(path).name.ifBlank { path }
@@ -207,12 +332,22 @@ class InstallForegroundService : Service() {
                 archiveName
             )
             InstallServiceController.updateProgress(operationId, ((index * 100f) / total).toInt(), batchStatus)
-            val success = InstallRepository.installArchive(path, forceReinstall = true) { pct, _ ->
+            var failureDetail = ""
+            val success = InstallRepository.installArchive(path, forceReinstall = true) { pct, status ->
                 val overall = ((index + (pct / 100f)) / total.toFloat()) * 100f
-                onProgress(operationId, overall.toInt(), batchStatus)
+                if (isArchiveFailureDetail(status)) {
+                    failureDetail = status
+                }
+                onProgress(operationId, overall.toInt(), status.ifBlank { batchStatus })
             }
             if (success) {
                 successCount++
+            } else {
+                failureDetails += if (failureDetail.isBlank()) {
+                    archiveName
+                } else {
+                    "$archiveName: $failureDetail"
+                }
             }
         }
 
@@ -225,12 +360,18 @@ class InstallForegroundService : Service() {
             )
             successCount > 0 -> InstallResult(
                 status = InstallResultStatus.PARTIAL,
-                message = getString(R.string.install_partial_archive_batch, successCount, failureCount),
+                message = archiveBatchFailureMessage(
+                    getString(R.string.install_partial_archive_batch, successCount, failureCount),
+                    failureDetails
+                ),
                 deleteOptions = deleteOptions
             )
             else -> InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_failed_archive_batch, total),
+                message = archiveBatchFailureMessage(
+                    getString(R.string.install_failed_archive_batch, total),
+                    failureDetails
+                ),
                 deleteOptions = deleteOptions
             )
         }
@@ -275,6 +416,28 @@ class InstallForegroundService : Service() {
         InstallServiceController.updateProgress(operationId, percent, status)
         updateNotification(status)
     }
+
+    private fun isArchiveFailureDetail(status: String): Boolean {
+        return status.isNotBlank()
+            && status != getString(R.string.install_status_archive)
+            && status != "Installing archive..."
+            && !status.startsWith(getString(R.string.install_status_archive).removeSuffix("\u2026"))
+            && !status.startsWith("Installing archive")
+    }
+
+    private fun archiveFailureMessage(detail: String): String =
+        if (detail.isBlank()) {
+            getString(R.string.install_failed_archive)
+        } else {
+            getString(R.string.install_failed_archive_detail, detail)
+        }
+
+    private fun archiveBatchFailureMessage(summary: String, details: List<String>): String =
+        if (details.isEmpty()) {
+            summary
+        } else {
+            getString(R.string.install_failed_archive_batch_detail, summary, details.joinToString("\n"))
+        }
 
     private fun buildNotification(status: String) =
         NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
