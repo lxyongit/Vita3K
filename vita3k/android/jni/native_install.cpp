@@ -24,6 +24,52 @@
 #include <packages/pkg.h>
 #include <rif2zrif.h>
 #include <util/log.h>
+#include <util/string_utils.h>
+
+#include <algorithm>
+
+namespace {
+
+bool is_base_archive_content(const ContentInfo &info) {
+    const auto normalized_path = string_utils::tolower(info.path);
+    const auto has_path_segment = [&](const std::string &segment) {
+        return (normalized_path == segment)
+            || normalized_path.starts_with(segment + "/")
+            || normalized_path.contains("/" + segment + "/");
+    };
+
+    if (has_path_segment("patch") || has_path_segment("addcont") || has_path_segment("theme"))
+        return false;
+    if (has_path_segment("app"))
+        return true;
+
+    return (info.category != "ac") && !info.category.contains("gp") && (info.category != "theme");
+}
+
+std::string archive_content_label(const ContentInfo &info) {
+    return fmt::format("root='{}', title_id='{}', category='{}'",
+        info.path.empty() ? std::string("<archive root>") : info.path,
+        info.title_id.empty() ? std::string("<unknown>") : info.title_id,
+        info.category.empty() ? std::string("<unknown>") : info.category);
+}
+
+std::string archive_failure_summary(const std::vector<ContentInfo> &result) {
+    std::string summary;
+    for (const auto &info : result) {
+        if (info.state)
+            continue;
+
+        if (!summary.empty())
+            summary += "\n";
+
+        summary += fmt::format("- {} failed", archive_content_label(info));
+        if (!info.error.empty())
+            summary += fmt::format(": {}", info.error);
+    }
+    return summary;
+}
+
+} // namespace
 
 extern "C" {
 
@@ -85,22 +131,61 @@ Java_org_vita3k_emulator_NativeLib_installArchive(JNIEnv *env, jclass, jstring p
     const std::string path = jstring_to_string(env, path_str);
     ScopedJniCallback progress_callback(env, callback, "onProgress", "(ILjava/lang/String;)V");
 
-    auto progress_fn = [&progress_callback](ArchiveContents contents) {
+    std::string last_archive_error;
+    auto progress_fn = [&progress_callback, &last_archive_error](ArchiveContents contents) {
         int percent = 0;
         if (contents.progress.has_value()) {
             percent = static_cast<int>(contents.progress.value());
         } else if (contents.count.has_value() && contents.current.has_value() && contents.count.value() > 0) {
             percent = static_cast<int>((static_cast<float>(contents.current.value()) / contents.count.value()) * 100.0f);
         }
-        progress_callback.call_progress(percent, "Installing archive...");
+        const auto status = contents.status.value_or("Installing archive...");
+        if (contents.status.has_value())
+            last_archive_error = status;
+        progress_callback.call_progress(percent, status.c_str());
     };
 
     const auto reinstall_fn = [force_reinstall](const std::string &, const std::string &) -> bool { return static_cast<bool>(force_reinstall); };
     const auto result = install_archive(*emuenv, fs::path(path), progress_fn, reinstall_fn);
-    if (!result.empty())
-        app::scan_apps(*emuenv);
+    const bool has_base_content = std::any_of(result.begin(), result.end(), is_base_archive_content);
+    const bool has_success = std::any_of(result.begin(), result.end(), [](const ContentInfo &info) {
+        return info.state;
+    });
+    const bool has_successful_base_content = std::any_of(result.begin(), result.end(), [](const ContentInfo &info) {
+        return info.state && is_base_archive_content(info);
+    });
+    const bool success = has_base_content ? has_successful_base_content : has_success;
 
-    return result.empty() ? JNI_FALSE : JNI_TRUE;
+    if (success) {
+        LOG_INFO("Archive installed successfully: {}", path);
+        app::scan_apps(*emuenv);
+    } else {
+        std::string failure_reason = "Archive installation failed.";
+        const auto summary = archive_failure_summary(result);
+        const auto failed_base_content = std::find_if(result.begin(), result.end(), [](const ContentInfo &info) {
+            return is_base_archive_content(info) && !info.state && !info.error.empty();
+        });
+        const auto failed_content = std::find_if(result.begin(), result.end(), [](const ContentInfo &info) {
+            return !info.state && !info.error.empty();
+        });
+
+        if (!summary.empty())
+            failure_reason = "Archive installation failed:\n" + summary;
+        else if (failed_base_content != result.end())
+            failure_reason = failed_base_content->error;
+        else if (has_base_content && !has_successful_base_content)
+            failure_reason = "Archive installation failed: the base app was not installed successfully.";
+        else if (failed_content != result.end())
+            failure_reason = failed_content->error;
+        else if (result.empty())
+            failure_reason = "Archive installation failed: no installable content was found.";
+        else if (!last_archive_error.empty())
+            failure_reason = last_archive_error;
+        LOG_ERROR("{} Path: {}", failure_reason, path);
+        progress_callback.call_progress(0, failure_reason.c_str());
+    }
+
+    return success ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL

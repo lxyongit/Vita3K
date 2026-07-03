@@ -313,6 +313,18 @@ if(APPLE)
 	if(MACDEPLOYQT_EXECUTABLE)
 		add_custom_command(TARGET vita3k POST_BUILD
 			COMMAND "${MACDEPLOYQT_EXECUTABLE}" "$<TARGET_FILE_DIR:vita3k>/../.." "$<$<CONFIG:Debug,RelWithDebInfo>:-no-strip>")
+
+		# Qt's macdeployqt can omit the Cocoa platform plug-in when Qt is
+		# installed from split Homebrew formulae. Without it QApplication aborts
+		# before the Vita3K window is created.
+		set(QT_COCOA_PLATFORM_PLUGIN
+			"${QT6_INSTALL_PREFIX}/${QT6_INSTALL_PLUGINS}/platforms/libqcocoa.dylib")
+		if(EXISTS "${QT_COCOA_PLATFORM_PLUGIN}")
+			add_custom_command(TARGET vita3k POST_BUILD
+				COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:vita3k>/../PlugIns/platforms"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QT_COCOA_PLATFORM_PLUGIN}"
+					"$<TARGET_FILE_DIR:vita3k>/../PlugIns/platforms/libqcocoa.dylib")
+		endif()
 	endif()
 
 	add_custom_command(

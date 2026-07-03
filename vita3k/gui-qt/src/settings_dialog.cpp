@@ -44,6 +44,7 @@
 #include <QComboBox>
 #include <QCompleter>
 #include <QDialogButtonBox>
+#include <QEvent>
 #include <QFileDialog>
 #include <QFontDatabase>
 #include <QGridLayout>
@@ -212,6 +213,13 @@ void SettingsDialog::refresh_themes() {
 }
 
 SettingsDialog::~SettingsDialog() {
+}
+
+void SettingsDialog::changeEvent(QEvent *event) {
+    if (event->type() == QEvent::LanguageChange)
+        m_ui->retranslateUi(this);
+
+    QDialog::changeEvent(event);
 }
 
 void SettingsDialog::set_storage_path_locked(bool locked) {
@@ -534,7 +542,6 @@ void SettingsDialog::load_config() {
     update_http_retry_labels();
     populate_adhoc_list();
 
-    m_ui->show_welcome->setChecked(emuenv.cfg.show_welcome);
     m_ui->warn_missing_firmware->setChecked(emuenv.cfg.warn_missing_firmware);
     m_ui->confirm_exit_app->setChecked(m_gui_settings
             ? m_gui_settings->get_value(gui::mw_confirmExitApp).toBool()
@@ -694,7 +701,6 @@ void SettingsDialog::build_desired_config(Config &desired) const {
     desired.http_read_end_attempts = m_ui->http_read_end_attempts->value();
     desired.http_read_end_sleep_ms = m_ui->http_read_end_sleep->value();
     desired.adhoc_addr = m_ui->adhoc_address_box->currentIndex();
-    desired.show_welcome = m_ui->show_welcome->isChecked();
     desired.warn_missing_firmware = m_ui->warn_missing_firmware->isChecked();
     desired.user_lang = m_ui->ui_language_box->currentData().toString().toStdString();
     current.log_active_shaders = m_ui->log_active_shaders->isChecked();
@@ -1259,7 +1265,6 @@ void SettingsDialog::setup_connections() {
         { m_ui->label_screenshot_format, tr("Screenshot Format"), m_tooltips->screenshot_format },
         { m_ui->screenshot_format, tr("Screenshot Format"), m_tooltips->screenshot_format },
         // Interface
-        { m_ui->show_welcome, tr("Show welcome screen"), m_tooltips->show_welcome_screen },
         { m_ui->warn_missing_firmware, tr("Warn when firmware is missing"), m_tooltips->warn_missing_firmware },
         { m_ui->confirm_exit_app, tr("Show exit app confirmation"), m_tooltips->confirm_exit_app },
         { m_ui->warn_admin_privileges, tr("Warn when running with administrator privileges"), m_tooltips->warn_admin_privileges },

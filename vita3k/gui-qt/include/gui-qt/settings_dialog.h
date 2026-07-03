@@ -69,6 +69,9 @@ public:
 
     void reject() override;
 
+protected:
+    void changeEvent(QEvent *event) override;
+
 Q_SIGNALS:
     void gui_stylesheet_request();
     void gui_theme_music_settings_request();

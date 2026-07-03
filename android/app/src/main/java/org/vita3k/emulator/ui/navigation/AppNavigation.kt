@@ -46,12 +46,6 @@ import org.vita3k.emulator.ui.viewmodel.InstallType
 import org.vita3k.emulator.ui.viewmodel.SettingsViewModel
 import org.vita3k.emulator.ui.viewmodel.UserManagementViewModel
 
-private const val ROUTE_INITIAL_SETUP = "initial_setup"
-private const val ROUTE_INITIAL_SETUP_MANUAL = "initial_setup/manual"
-private const val ROUTE_APPS_LIST = "apps_list"
-private const val ROUTE_SETTINGS = "settings"
-private const val ROUTE_USER_MANAGEMENT = "users"
-private const val ROUTE_TROPHIES = "trophies"
 private const val ROUTE_CUSTOM_CONFIG = "settings/custom/{titleId}?appName={appName}"
 private const val ARG_TITLE_ID = "titleId"
 private const val ARG_APP_NAME = "appName"
@@ -64,7 +58,11 @@ private fun customConfigRoute(titleId: String, appName: String): String {
     return "settings/custom/${Uri.encode(titleId)}?appName=${Uri.encode(appName)}"
 }
 
-private fun isTrophyRoute(route: String?): Boolean = route == ROUTE_TROPHIES
+private fun isInitialSetupRoute(route: String?): Boolean {
+    return route == MainActivity.ROUTE_INITIAL_SETUP || route == MainActivity.ROUTE_INITIAL_SETUP_MANUAL
+}
+
+private fun isTrophyRoute(route: String?): Boolean = route == MainActivity.ROUTE_TROPHIES
 
 @Composable
 fun AppNavigation(
@@ -72,17 +70,36 @@ fun AppNavigation(
     installViewModel: InstallViewModel,
     settingsViewModel: SettingsViewModel,
     userManagementViewModel: UserManagementViewModel,
+    initialRoute: String? = null,
     onAppLaunch: (AppInfo) -> Unit
 ) {
     val navController = rememberNavController()
     val currentBackStackEntry by navController.currentBackStackEntryAsState()
     val context = LocalContext.current
     val activity = context as? MainActivity
+    val requestedInitialRoute = initialRoute?.takeIf {
+        MainActivity.isSettingsRoute(it) || isInitialSetupRoute(it)
+    }
+    val launchedDirectlyToSettings = MainActivity.isSettingsRoute(initialRoute)
     val trophyRouteActive = isTrophyRoute(currentBackStackEntry?.destination?.route)
     var showArchiveSourceDialog by remember { mutableStateOf(false) }
     var showStandaloneLicenseDialog by remember { mutableStateOf(false) }
+    var initialCustomRouteHandled by remember(requestedInitialRoute) {
+        mutableStateOf(requestedInitialRoute == null || !MainActivity.isCustomSettingsRoute(requestedInitialRoute))
+    }
     val startDestination by produceState<String?>(initialValue = null, key1 = context) {
-        value = if (AppStorage.isInitialSetupCompleted(context)) ROUTE_APPS_LIST else ROUTE_INITIAL_SETUP
+        value = if (requestedInitialRoute == MainActivity.ROUTE_INITIAL_SETUP_MANUAL) {
+            MainActivity.ROUTE_INITIAL_SETUP_MANUAL
+        } else if (AppStorage.isInitialSetupCompleted(context)) {
+            if (requestedInitialRoute == MainActivity.ROUTE_SETTINGS ||
+                MainActivity.isSettingsRoute(requestedInitialRoute)) {
+                MainActivity.ROUTE_SETTINGS
+            } else {
+                MainActivity.ROUTE_APPS_LIST
+            }
+        } else {
+            MainActivity.ROUTE_INITIAL_SETUP
+        }
     }
 
     ImmersiveLandscapeEffect(activity = activity, enabled = trophyRouteActive)
@@ -226,12 +243,12 @@ fun AppNavigation(
         popEnterTransition = { EnterTransition.None },
         popExitTransition = { ExitTransition.None }
     ) {
-        composable(ROUTE_INITIAL_SETUP) {
+        composable(MainActivity.ROUTE_INITIAL_SETUP) {
             val completeSetup: () -> Unit = {
                 AppStorage.setInitialSetupCompleted(context, true)
-                navController.navigate(ROUTE_APPS_LIST) {
+                navController.navigate(MainActivity.ROUTE_APPS_LIST) {
                     launchSingleTop = true
-                    popUpTo(ROUTE_INITIAL_SETUP) { inclusive = true }
+                    popUpTo(MainActivity.ROUTE_INITIAL_SETUP) { inclusive = true }
                 }
             }
 
@@ -245,18 +262,25 @@ fun AppNavigation(
             )
         }
 
-        composable(ROUTE_INITIAL_SETUP_MANUAL) {
+        composable(MainActivity.ROUTE_INITIAL_SETUP_MANUAL) {
+            val openLibrary: () -> Unit = {
+                navController.navigate(MainActivity.ROUTE_APPS_LIST) {
+                    launchSingleTop = true
+                    popUpTo(MainActivity.ROUTE_INITIAL_SETUP_MANUAL) { inclusive = true }
+                }
+            }
+
             InitialSetupScreen(
                 firmwareInstallState = appsListViewModel.firmwareInstallState,
                 preferredLanguageIndex = settingsViewModel.config.sysLang,
                 onInstallFirmware = { requestInstallPicker(InstallType.FIRMWARE) },
                 dismissLabel = stringResource(org.vita3k.emulator.R.string.emulation_exit),
                 onSkip = { navController.popBackStack() },
-                onFinish = { navController.popBackStack() }
+                onFinish = openLibrary
             )
         }
 
-        composable(ROUTE_APPS_LIST) {
+        composable(MainActivity.ROUTE_APPS_LIST) {
             AppsListScreen(
                 apps = appsListViewModel.apps,
                 initialized = appsListViewModel.initialized,
@@ -285,27 +309,26 @@ fun AppNavigation(
                 onSearchChanged = { appsListViewModel.setSearch(it) },
                 onSortChanged = { appsListViewModel.setSort(it) },
                 onViewModeToggle = { appsListViewModel.toggleViewMode() },
-                onCheckForUpdates = { appsListViewModel.checkForUpdates() },
                 onDismissUpdateCheckResult = { appsListViewModel.dismissUpdateCheckResult() },
                 onRefresh = { appsListViewModel.refreshAppsList(syncCompatibility = true) },
                 onInstallClick = { installViewModel.showSheet() },
                 onOpenSettings = {
-                    navController.navigate(ROUTE_SETTINGS) {
+                    navController.navigate(MainActivity.ROUTE_SETTINGS) {
                         launchSingleTop = true
                     }
                 },
                 onOpenTrophyManager = {
-                    navController.navigate(ROUTE_TROPHIES) {
+                    navController.navigate(MainActivity.ROUTE_TROPHIES) {
                         launchSingleTop = true
                     }
                 },
                 onOpenUserManagement = {
-                    navController.navigate(ROUTE_USER_MANAGEMENT) {
+                    navController.navigate(MainActivity.ROUTE_USER_MANAGEMENT) {
                         launchSingleTop = true
                     }
                 },
                 onOpenWelcomeScreen = {
-                    navController.navigate(ROUTE_INITIAL_SETUP_MANUAL) {
+                    navController.navigate(MainActivity.ROUTE_INITIAL_SETUP_MANUAL) {
                         launchSingleTop = true
                     }
                 },
@@ -317,7 +340,7 @@ fun AppNavigation(
             )
         }
 
-        composable(route = ROUTE_TROPHIES) {
+        composable(route = MainActivity.ROUTE_TROPHIES) {
             val trophyViewerViewModel: TrophyViewerViewModel = viewModel(
                 factory = TrophyViewerViewModel.factory()
             )
@@ -328,17 +351,36 @@ fun AppNavigation(
             )
         }
 
-        composable(ROUTE_SETTINGS) {
+        composable(MainActivity.ROUTE_SETTINGS) {
+            val initialCustomRoute = requestedInitialRoute
+            LaunchedEffect(initialCustomRoute, initialCustomRouteHandled) {
+                val customRoute = initialCustomRoute?.takeIf {
+                    MainActivity.isSettingsRoute(it) && it != MainActivity.ROUTE_SETTINGS
+                } ?: return@LaunchedEffect
+                if (initialCustomRouteHandled) {
+                    return@LaunchedEffect
+                }
+
+                initialCustomRouteHandled = true
+                navController.navigate(customRoute)
+            }
+
             SettingsRoute(
                 titleId = null,
                 appName = null,
                 viewModel = settingsViewModel,
                 onStorageChanged = { appsListViewModel.refreshAppsList() },
-                onBack = { navController.popBackStack() }
+                onBack = {
+                    if (launchedDirectlyToSettings) {
+                        activity?.finish()
+                    } else {
+                        navController.popBackStack()
+                    }
+                }
             )
         }
 
-        composable(ROUTE_USER_MANAGEMENT) {
+        composable(MainActivity.ROUTE_USER_MANAGEMENT) {
             UserManagementScreen(
                 viewModel = userManagementViewModel,
                 onBack = { navController.popBackStack() },

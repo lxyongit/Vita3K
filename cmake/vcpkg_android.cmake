@@ -20,9 +20,19 @@
 if (VCPKG_TARGET_ANDROID)
 
     #
-    # 1. Check the presence of environment variable ANDROID_NDK_HOME
+    # 1. Check the presence of needed variable ANDROID_NDK_HOME
     #
-    if (NOT DEFINED ENV{ANDROID_NDK_HOME})
+    if (DEFINED ENV{ANDROID_NDK_HOME})
+        set(ANDROID_NDK_HOME "$ENV{ANDROID_NDK_HOME}")
+    elseif (DEFINED ANDROID_NDK)
+        set(ANDROID_NDK_HOME "${ANDROID_NDK}")
+    elseif (DEFINED CMAKE_ANDROID_NDK)
+        set(ANDROID_NDK_HOME "${CMAKE_ANDROID_NDK}")
+    elseif (DEFINED ENV{ANDROID_NDK})
+        set(ANDROID_NDK_HOME "$ENV{ANDROID_NDK}")
+    endif()
+
+    if (NOT DEFINED ANDROID_NDK_HOME)
         message(FATAL_ERROR "
         Please set an environment variable ANDROID_NDK_HOME
         For example:
@@ -32,16 +42,28 @@ if (VCPKG_TARGET_ANDROID)
         ")
     endif()
 
+    # Export to environment for vcpkg internal use
+    set(ENV{ANDROID_NDK_HOME} "${ANDROID_NDK_HOME}")
+
     #
-    # 2. Check the presence of environment variable VCPKG_ROOT
+    # 2. Check the presence of needed variable VCPKG_ROOT
     #
-    if (NOT DEFINED ENV{VCPKG_ROOT})
+    if (DEFINED ENV{VCPKG_ROOT})
+        set(VCPKG_ROOT "$ENV{VCPKG_ROOT}")
+    elseif (EXISTS "${CMAKE_SOURCE_DIR}/vcpkg")
+        set(VCPKG_ROOT "${CMAKE_SOURCE_DIR}/vcpkg")
+    endif()
+
+    if (NOT DEFINED VCPKG_ROOT)
         message(FATAL_ERROR "
         Please set an environment variable VCPKG_ROOT
         For example:
         export VCPKG_ROOT=/path/to/vcpkg
         ")
     endif()
+
+    # Export to environment for vcpkg internal use
+    set(ENV{VCPKG_ROOT} "${VCPKG_ROOT}")
 
 
     #
@@ -91,8 +113,8 @@ if (VCPKG_TARGET_ANDROID)
     # When using vcpkg, the vcpkg toolchain shall be specified first. 
     # However, vcpkg provides a way to preload and additional toolchain, 
     # with the VCPKG_CHAINLOAD_TOOLCHAIN_FILE option.
-    set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE "$ENV{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake")
-    set(CMAKE_TOOLCHAIN_FILE "$ENV{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake")
+    set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE "${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake")
+    set(CMAKE_TOOLCHAIN_FILE "${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake")
     message("vcpkg_android.cmake: CMAKE_TOOLCHAIN_FILE was set to ${CMAKE_TOOLCHAIN_FILE}")
     message("vcpkg_android.cmake: VCPKG_CHAINLOAD_TOOLCHAIN_FILE was set to ${VCPKG_CHAINLOAD_TOOLCHAIN_FILE}")
 

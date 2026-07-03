@@ -56,7 +56,9 @@
 
 #include "patch/patch.h"
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 #include <regex>
 
 typedef std::shared_ptr<mz_zip_archive> ZipPtr;
@@ -78,6 +80,65 @@ static size_t write_to_buffer(void *pOpaque, mz_uint64 file_ofs, const void *pBu
 
 static const char *miniz_get_error(const ZipPtr &zip) {
     return mz_zip_get_error_string(mz_zip_get_last_error(zip.get()));
+}
+
+static std::optional<std::string> find_archive_entry_path(const ZipPtr &zip, const std::string &path) {
+    const auto normalized_path = string_utils::tolower(path);
+    const auto num_files = mz_zip_reader_get_num_files(zip.get());
+    for (mz_uint i = 0; i < num_files; i++) {
+        mz_zip_archive_file_stat file_stat;
+        if (!mz_zip_reader_file_stat(zip.get(), i, &file_stat))
+            continue;
+
+        const std::string filename = file_stat.m_filename;
+        if (string_utils::tolower(filename) == normalized_path)
+            return filename;
+    }
+
+    return std::nullopt;
+}
+
+static bool extract_archive_file_to_buffer(const ZipPtr &zip, const std::string &path, vfs::FileBuffer &buffer) {
+    const auto archive_path = find_archive_entry_path(zip, path);
+    if (!archive_path.has_value())
+        return false;
+
+    return mz_zip_reader_extract_file_to_callback(zip.get(), archive_path->c_str(), &write_to_buffer, &buffer, 0);
+}
+
+static bool install_archive_license(EmuEnvState &emuenv, const ZipPtr &zip, const sfo::SfoAppInfo &app_info) {
+    if (app_info.app_title_id.empty() || app_info.app_content_id.empty())
+        return true;
+
+    const auto archive_license_path = fmt::format("license/{}/{}.rif", app_info.app_title_id, app_info.app_content_id);
+    const auto license_entry = find_archive_entry_path(zip, archive_license_path);
+    if (!license_entry.has_value())
+        return true;
+
+    const auto license_path = emuenv.vita_fs_path / "ux0/license" / app_info.app_title_id
+        / fmt::format("{}.rif", app_info.app_content_id);
+    const auto license_path_utf8 = fs_utils::path_to_utf8(license_path);
+    const auto license_directory_utf8 = fs_utils::path_to_utf8(license_path.parent_path());
+    boost::system::error_code fs_error;
+    fs::create_directories(license_path.parent_path(), fs_error);
+    if (fs_error) {
+        LOG_ERROR("Failed to create archive license directory '{}': {}", license_directory_utf8, fs_error.message());
+        return false;
+    }
+
+    const auto license_index = mz_zip_reader_locate_file(zip.get(), license_entry->c_str(), nullptr, 0);
+    if (license_index < 0) {
+        LOG_ERROR("Failed to locate archive license '{}': {}", *license_entry, miniz_get_error(zip));
+        return false;
+    }
+
+    if (!mz_zip_reader_extract_to_file(zip.get(), static_cast<mz_uint>(license_index), license_path_utf8.c_str(), 0)) {
+        LOG_ERROR("Failed to extract archive license '{}' to '{}': {}", *license_entry, license_path_utf8, miniz_get_error(zip));
+        return false;
+    }
+
+    LOG_INFO("Installed archive license: {}", license_path_utf8);
+    return true;
 }
 
 static std::string fallback_theme_root_name(const std::string &content_path) {
@@ -109,7 +170,7 @@ static bool is_nonpdrm(EmuEnvState &emuenv, const fs::path &output_path) {
     return false;
 }
 
-static bool set_content_path(EmuEnvState &emuenv, const bool is_theme, fs::path &dest_path) {
+static bool set_content_path(EmuEnvState &emuenv, const bool is_theme, fs::path &dest_path, std::string *error = nullptr) {
     const auto app_path = dest_path / "app" / emuenv.app_info.app_title_id;
 
     if (emuenv.app_info.app_category == "ac") {
@@ -124,6 +185,8 @@ static bool set_content_path(EmuEnvState &emuenv, const bool is_theme, fs::path 
     } else if (emuenv.app_info.app_category.contains("gp")) {
         if (!fs::exists(app_path) || fs::is_empty(app_path)) {
             LOG_ERROR("Install app before patch");
+            if (error)
+                *error = fmt::format("Patch content for {} was found, but the base app is not installed in {}.", emuenv.app_info.app_title_id, app_path);
             return false;
         }
         dest_path /= fs::path("patch") / emuenv.app_info.app_title_id;
@@ -157,6 +220,7 @@ static void set_theme_name(EmuEnvState &emuenv, const vfs::FileBuffer &buffer, c
         buffer.size());
     emuenv.app_info.app_content_id = resolved_id;
     emuenv.app_info.app_title_id = resolved_id;
+    emuenv.app_info.app_category = "theme";
 
     if (!title.empty()) {
         emuenv.app_info.app_title = title;
@@ -165,38 +229,71 @@ static void set_theme_name(EmuEnvState &emuenv, const vfs::FileBuffer &buffer, c
     }
 }
 
-static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, const std::string &content_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback) {
+static uint32_t archive_content_path_rank(const std::string &content_path) {
+    const auto normalized = string_utils::tolower(content_path);
+    const auto has_segment = [&](const std::string &segment) {
+        return (normalized == segment)
+            || normalized.starts_with(segment + "/")
+            || normalized.contains("/" + segment + "/");
+    };
+
+    if (has_segment("app"))
+        return 0;
+    if (has_segment("patch"))
+        return 1;
+    if (has_segment("addcont"))
+        return 2;
+    if (has_segment("theme"))
+        return 3;
+    return 4;
+}
+
+static uint32_t archive_content_install_rank(EmuEnvState &emuenv, const ZipPtr &zip, const std::string &content_path) {
+    const auto path_rank = archive_content_path_rank(content_path);
+    if (path_rank != 4)
+        return path_rank;
+
+    vfs::FileBuffer buffer, theme;
+    const auto sfo_path = content_path + "sce_sys/param.sfo";
+    if (extract_archive_file_to_buffer(zip, sfo_path, buffer)) {
+        sfo::SfoAppInfo app_info;
+        sfo::get_param_info(app_info, buffer, emuenv.cfg.sys_lang);
+        if (app_info.app_category == "ac")
+            return 2;
+        if (app_info.app_category.contains("gp"))
+            return 1;
+        return 0;
+    }
+
+    const auto theme_path = content_path + "theme.xml";
+    if (extract_archive_file_to_buffer(zip, theme_path, theme))
+        return 3;
+
+    return 4;
+}
+
+static sfo::SfoAppInfo get_archive_content_info(EmuEnvState &emuenv, const ZipPtr &zip, const std::string &content_path) {
+    sfo::SfoAppInfo app_info;
+    vfs::FileBuffer buffer, theme;
+    const auto sfo_path = content_path + "sce_sys/param.sfo";
+    if (extract_archive_file_to_buffer(zip, sfo_path, buffer)) {
+        sfo::get_param_info(app_info, buffer, emuenv.cfg.sys_lang);
+    } else if (extract_archive_file_to_buffer(zip, content_path + "theme.xml", theme)) {
+        set_theme_name(emuenv, theme, fallback_theme_root_name(content_path));
+        app_info = emuenv.app_info;
+    }
+
+    return app_info;
+}
+
+static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, const std::string &content_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback, std::string *install_error = nullptr) {
+    LOG_INFO("Installing archive content root: {}", content_path.empty() ? std::string("<archive root>") : content_path);
+
     std::string sfo_path = "sce_sys/param.sfo";
     std::string theme_path = "theme.xml";
     vfs::FileBuffer buffer, theme;
-
-    const auto is_theme = mz_zip_reader_extract_file_to_callback(zip.get(), (content_path + theme_path).c_str(), &write_to_buffer, &theme, 0);
-    const std::string theme_root_name = fallback_theme_root_name(content_path);
-
-    auto output_path{ emuenv.vita_fs_path / "ux0" };
-    if (mz_zip_reader_extract_file_to_callback(zip.get(), (content_path + sfo_path).c_str(), &write_to_buffer, &buffer, 0)) {
-        sfo::get_param_info(emuenv.app_info, buffer, emuenv.cfg.sys_lang);
-        if (!set_content_path(emuenv, is_theme, output_path))
-            return false;
-    } else if (is_theme) {
-        set_theme_name(emuenv, theme, theme_root_name);
-        output_path /= fs::path("theme") / emuenv.app_info.app_content_id;
-    } else {
-        LOG_CRITICAL("miniz error: {} extracting file: {}", miniz_get_error(zip), sfo_path);
-        return false;
-    }
-
-    const auto created = fs::create_directories(output_path);
-    if (!created) {
-        if (reinstall_callback) {
-            if (!reinstall_callback(emuenv.app_info.app_title, emuenv.app_info.app_title_id)) {
-                LOG_INFO("{} already installed, skipping", emuenv.app_info.app_title_id);
-                return true;
-            }
-        }
-        fs::remove_all(output_path);
-    }
-
+    const auto path_rank = archive_content_path_rank(content_path);
+    const bool force_app_destination = path_rank == 0;
     float file_progress = 0;
     float decrypt_progress = 0;
 
@@ -204,39 +301,130 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
         if (progress_callback)
             progress_callback({ {}, {}, { file_progress * 0.7f + decrypt_progress * 0.3f } });
     };
+    const auto fail = [&](const std::string &message) {
+        LOG_ERROR("Archive content install failed: {}", message);
+        if (install_error)
+            *install_error = message;
+        if (progress_callback)
+            progress_callback({ {}, {}, { file_progress * 0.7f + decrypt_progress * 0.3f }, message });
+        return false;
+    };
+
+    const auto is_theme = extract_archive_file_to_buffer(zip, content_path + theme_path, theme);
+    const std::string theme_root_name = fallback_theme_root_name(content_path);
+
+    auto output_path{ emuenv.vita_fs_path / "ux0" };
+    if (extract_archive_file_to_buffer(zip, content_path + sfo_path, buffer)) {
+        sfo::get_param_info(emuenv.app_info, buffer, emuenv.cfg.sys_lang);
+        LOG_INFO("Archive content metadata: title='{}', title_id='{}', category='{}', content_id='{}', path_rank={}",
+            emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id, path_rank);
+        if (force_app_destination) {
+            if (emuenv.app_info.app_category.contains("gp")) {
+                LOG_WARN("Archive root '{}' is under app/ but reports patch category '{}'; treating it as base app content.",
+                    content_path, emuenv.app_info.app_category);
+                emuenv.app_info.app_category = "gd";
+            }
+            output_path /= fs::path("app") / emuenv.app_info.app_title_id;
+            emuenv.app_info.app_title += " (App)";
+        } else {
+            std::string error;
+            if (!set_content_path(emuenv, is_theme, output_path, &error))
+                return fail(error.empty() ? fmt::format("Failed to resolve install destination for archive content root '{}'.", content_path) : error);
+        }
+    } else if (is_theme) {
+        set_theme_name(emuenv, theme, theme_root_name);
+        output_path /= fs::path("theme") / emuenv.app_info.app_content_id;
+        LOG_INFO("Archive theme metadata: title='{}', title_id='{}', content_id='{}'",
+            emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_content_id);
+    } else {
+        return fail(fmt::format("Missing required metadata file '{}' in archive content root '{}'. miniz: {}",
+            sfo_path,
+            content_path.empty() ? std::string("<archive root>") : content_path,
+            miniz_get_error(zip)));
+    }
+
+    if (!is_theme && !install_archive_license(emuenv, zip, emuenv.app_info))
+        return fail(fmt::format("Failed to install archive license for '{}' [{}].",
+            emuenv.app_info.app_title, emuenv.app_info.app_title_id));
+
+    LOG_INFO("Archive content destination: {}", output_path);
+
+    boost::system::error_code fs_error;
+    const auto created = fs::create_directories(output_path, fs_error);
+    if (fs_error)
+        return fail(fmt::format("Failed to create install destination '{}': {}", output_path, fs_error.message()));
+
+    if (!created) {
+        if (reinstall_callback) {
+            if (!reinstall_callback(emuenv.app_info.app_title, emuenv.app_info.app_title_id)) {
+                LOG_INFO("{} already installed, skipping", emuenv.app_info.app_title_id);
+                return true;
+            }
+        }
+        fs::remove_all(output_path, fs_error);
+        if (fs_error)
+            return fail(fmt::format("Failed to remove existing install destination '{}': {}", output_path, fs_error.message()));
+    }
 
     mz_uint num_files = mz_zip_reader_get_num_files(zip.get());
+    bool extracted_any_file = false;
     for (mz_uint i = 0; i < num_files; i++) {
         mz_zip_archive_file_stat file_stat;
         if (!mz_zip_reader_file_stat(zip.get(), i, &file_stat)) {
+            LOG_WARN("Failed to read archive file stat at index {}: {}", i, miniz_get_error(zip));
             continue;
         }
         const std::string m_filename = file_stat.m_filename;
-        if (m_filename.contains(content_path)) {
+        if (m_filename.starts_with(content_path)) {
             file_progress = static_cast<float>(i) / num_files * 100.0f;
             update_progress();
 
             std::string replace_filename = m_filename.substr(content_path.size());
             const fs::path file_output = (output_path / fs_utils::utf8_to_path(replace_filename)).generic_path();
             if (mz_zip_reader_is_file_a_directory(zip.get(), i)) {
-                fs::create_directories(file_output);
+                fs_error.clear();
+                fs::create_directories(file_output, fs_error);
+                if (fs_error)
+                    return fail(fmt::format("Failed to create directory '{}': {}", file_output, fs_error.message()));
             } else {
-                fs::create_directories(file_output.parent_path());
+                fs_error.clear();
+                fs::create_directories(file_output.parent_path(), fs_error);
+                if (fs_error)
+                    return fail(fmt::format("Failed to create parent directory '{}': {}", file_output.parent_path(), fs_error.message()));
                 LOG_INFO("Extracting {}", file_output);
-                mz_zip_reader_extract_to_file(zip.get(), i, fs_utils::path_to_utf8(file_output).c_str(), 0);
+                if (!mz_zip_reader_extract_to_file(zip.get(), i, fs_utils::path_to_utf8(file_output).c_str(), 0))
+                    return fail(fmt::format("Failed to extract archive entry '{}' to '{}': {}", m_filename, file_output, miniz_get_error(zip)));
+                extracted_any_file = true;
             }
         }
     }
 
+    if (!extracted_any_file)
+        return fail(fmt::format("No files were extracted for archive content root '{}'.", content_path.empty() ? std::string("<archive root>") : content_path));
+
     if (fs::exists(output_path / "sce_sys/package/") && emuenv.app_info.app_title_id.starts_with("PCS")) {
         update_progress();
-        if (is_nonpdrm(emuenv, output_path))
+        if (is_nonpdrm(emuenv, output_path)) {
             decrypt_progress = 100.f;
-        else
-            return false;
+        } else {
+            return fail(fmt::format("NoNpDrm decryption failed for '{}' [{}]. Check that the license/work.bin is valid.",
+                emuenv.app_info.app_title,
+                emuenv.app_info.app_title_id));
+        }
     }
-    if (!copy_path(output_path, emuenv.vita_fs_path, emuenv.app_info.app_title_id, emuenv.app_info.app_category))
-        return false;
+    if (force_app_destination) {
+        const auto executable_path = output_path / EBOOT_PATH;
+        fs_error.clear();
+        if (!fs::is_regular_file(executable_path, fs_error) || fs_error)
+            return fail(fmt::format("Base app content '{}' is missing the required executable '{}'.",
+                content_path,
+                executable_path));
+    }
+    if (!force_app_destination && !copy_path(output_path, emuenv.vita_fs_path, emuenv.app_info.app_title_id, emuenv.app_info.app_category))
+        return fail(fmt::format("Failed to copy archive content '{}' into the Vita filesystem for title_id='{}', category='{}'.",
+            content_path,
+            emuenv.app_info.app_title_id,
+            emuenv.app_info.app_category));
 
     update_progress();
 
@@ -245,7 +433,7 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
     return true;
 }
 
-static std::vector<std::string> get_archive_contents_path(const ZipPtr &zip) {
+static std::vector<std::string> get_archive_contents_path(EmuEnvState &emuenv, const ZipPtr &zip) {
     mz_uint num_files = mz_zip_reader_get_num_files(zip.get());
     std::vector<std::string> content_path;
     std::string sfo_path = "sce_sys/param.sfo";
@@ -257,7 +445,8 @@ static std::vector<std::string> get_archive_contents_path(const ZipPtr &zip) {
             continue;
 
         std::string m_filename = std::string(file_stat.m_filename);
-        if (m_filename.contains("sce_module/steroid.suprx")) {
+        const auto normalized_filename = string_utils::tolower(m_filename);
+        if (normalized_filename.contains("sce_module/steroid.suprx")) {
             LOG_CRITICAL("A Vitamin dump was detected, aborting installation...");
 #ifdef __ANDROID__
             // SDL_ShowAndroidToast("Vitamin dumps are not supported!", 1, -1, 0, 0);
@@ -266,13 +455,21 @@ static std::vector<std::string> get_archive_contents_path(const ZipPtr &zip) {
             break;
         }
 
-        const auto is_content = m_filename.contains(sfo_path) || m_filename.contains(theme_path);
+        const auto is_content = normalized_filename.contains(sfo_path) || normalized_filename.contains(theme_path);
         if (is_content) {
-            const auto content_type = m_filename.contains(sfo_path) ? sfo_path : theme_path;
-            m_filename.erase(m_filename.find(content_type));
+            const auto content_type = normalized_filename.contains(sfo_path) ? sfo_path : theme_path;
+            m_filename.erase(normalized_filename.find(content_type));
             vector_utils::push_if_not_exists(content_path, m_filename);
         }
     }
+
+    std::stable_sort(content_path.begin(), content_path.end(), [&emuenv, &zip](const std::string &lhs, const std::string &rhs) {
+        const auto lhs_rank = archive_content_install_rank(emuenv, zip, lhs);
+        const auto rhs_rank = archive_content_install_rank(emuenv, zip, rhs);
+        if (lhs_rank != rhs_rank)
+            return lhs_rank < rhs_rank;
+        return lhs < rhs;
+    });
 
     return content_path;
 }
@@ -292,6 +489,8 @@ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &ar
     FILE *vpk_fp = FOPEN(archive_path.c_str(), "rb");
     if (!vpk_fp) {
         LOG_CRITICAL("Failed to load archive file in path: {}", fs_utils::path_to_utf8(archive_path));
+        if (progress_callback)
+            progress_callback({ {}, {}, { 0.f }, fmt::format("Failed to open archive file '{}'.", archive_path) });
         return {};
     }
 
@@ -300,15 +499,25 @@ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &ar
 
     if (!mz_zip_reader_init_cfile(zip.get(), vpk_fp, 0, 0)) {
         LOG_CRITICAL("miniz error reading archive: {}", miniz_get_error(zip));
+        if (progress_callback)
+            progress_callback({ {}, {}, { 0.f }, fmt::format("Failed to read archive '{}': {}", archive_path, miniz_get_error(zip)) });
         fclose(vpk_fp);
         return {};
     }
 
-    const auto content_path = get_archive_contents_path(zip);
+    const auto content_path = get_archive_contents_path(emuenv, zip);
     if (content_path.empty()) {
+        LOG_ERROR("No compatible app, patch, addcont, or theme content found in archive: {}", archive_path);
+        if (progress_callback)
+            progress_callback({ {}, {}, { 0.f }, fmt::format("No compatible app, patch, addcont, or theme content was found in '{}'.", archive_path) });
         fclose(vpk_fp);
         return {};
     }
+
+    LOG_INFO("Archive install started: {}", archive_path);
+    LOG_INFO("Archive compatible content count: {}", content_path.size());
+    for (const auto &path : content_path)
+        LOG_INFO("Archive content candidate: {}, rank={}", path.empty() ? std::string("<archive root>") : path, archive_content_install_rank(emuenv, zip, path));
 
     const auto count = static_cast<float>(content_path.size());
     float current = 0.f;
@@ -319,13 +528,45 @@ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &ar
     update_progress();
 
     std::vector<ContentInfo> content_installed{};
+    std::string base_install_error;
     for (auto &path : content_path) {
         current++;
         update_progress();
-        bool state = install_archive_content(emuenv, zip, path, progress_callback, reinstall_callback);
+        const auto rank = archive_content_install_rank(emuenv, zip, path);
+        std::string install_error;
+        bool state = false;
+        auto app_info = emuenv.app_info;
+        if (!base_install_error.empty() && (rank == 1 || rank == 2)) {
+            install_error = fmt::format("Skipped archive content root '{}' because the base app content failed to install first: {}",
+                path.empty() ? std::string("<archive root>") : path,
+                base_install_error);
+            LOG_ERROR("Archive content install failed: {}", install_error);
+            if (progress_callback)
+                progress_callback({ {}, {}, {}, install_error });
+            app_info = get_archive_content_info(emuenv, zip, path);
+        } else {
+            state = install_archive_content(emuenv, zip, path, progress_callback, reinstall_callback, &install_error);
+            app_info = emuenv.app_info;
+            if ((rank == 0) && !state && !install_error.empty())
+                base_install_error = install_error;
+        }
         // Can't use emplace_back due to Clang 15 for macos
-        content_installed.push_back({ emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id, path, state });
+        content_installed.push_back({ app_info.app_title, app_info.app_title_id, app_info.app_category, app_info.app_content_id, path, install_error, state });
+        LOG_INFO("Archive content install result: root='{}', title='{}', title_id='{}', category='{}', content_id='{}', state={}, error='{}'",
+            path.empty() ? std::string("<archive root>") : path,
+            app_info.app_title,
+            app_info.app_title_id,
+            app_info.app_category,
+            app_info.app_content_id,
+            state ? "success" : "failed",
+            install_error);
     }
+
+    const auto success_count = std::count_if(content_installed.begin(), content_installed.end(), [](const ContentInfo &info) {
+        return info.state;
+    });
+    LOG_INFO("Archive install finished: {}, success_count={}, failure_count={}",
+        archive_path, success_count, content_installed.size() - success_count);
 
     fclose(vpk_fp);
     return content_installed;

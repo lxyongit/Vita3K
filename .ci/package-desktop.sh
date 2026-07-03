@@ -59,17 +59,20 @@ case "$PLATFORM" in
     macos-*)
         dmg_name="vita3k-${GIT_SHORT_SHA:-$(git_short_sha)}-${PLATFORM}.dmg"
         pushd "$build_dir" > /dev/null
-        create-dmg \
-            --volname "Vita3K Installer" \
-            --volicon Vita3K.app/Contents/Resources/Vita3K.icns \
-            --window-size 500 300 \
-            --icon-size 100 \
-            --icon Vita3K.app 120 115 \
-            --app-drop-link 360 115 \
-            "$dmg_name" \
-            Vita3K.app
+        dmg_options=(
+            --volname "Vita3K Installer"
+            --volicon Vita3K.app/Contents/Resources/Vita3K.icns
+            --window-size 500 300
+            --icon-size 100
+            --icon Vita3K.app 120 115
+            --app-drop-link 360 115
+        )
+        if ! create-dmg --overwrite "${dmg_options[@]}" "$dmg_name" Vita3K.app; then
+            echo "Finder could not apply the DMG layout; retrying without Finder customisation." >&2
+            create-dmg --overwrite --skip-jenkins "${dmg_options[@]}" "$dmg_name" Vita3K.app
+        fi
         mv -f "$dmg_name" "$repo_root/$OUTPUT_DIR/"
-        rm -rf Vita3K.app
+        # rm -rf Vita3K.app
         popd > /dev/null
         ;;
     windows-*)

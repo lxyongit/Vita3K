@@ -32,6 +32,7 @@ struct ArchiveContents {
     std::optional<float> count;
     std::optional<float> current;
     std::optional<float> progress;
+    std::optional<std::string> status;
 };
 
 struct ContentInfo {
@@ -40,6 +41,7 @@ struct ContentInfo {
     std::string category;
     std::string content_id;
     std::string path;
+    std::string error;
     bool state = false;
 };
 

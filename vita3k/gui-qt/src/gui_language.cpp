@@ -23,6 +23,7 @@
 #include <QFileInfo>
 #include <QLocale>
 #include <QSet>
+#include <QStringList>
 #include <QTranslator>
 
 #include <array>
@@ -89,6 +90,41 @@ static QSet<QString> available_translation_tags(const fs::path &static_assets_pa
     return tags;
 }
 
+static QString find_best_language_tag(const QSet<QString> &available_tags, const QString &configured_tag) {
+    if (available_tags.isEmpty())
+        return QStringLiteral("en");
+
+    const auto find_exact = [&available_tags](const QString &tag) -> QString {
+        const auto it = std::find_if(available_tags.cbegin(), available_tags.cend(), [&tag](const QString &candidate) {
+            return candidate.compare(tag, Qt::CaseInsensitive) == 0;
+        });
+        return it == available_tags.cend() ? QString() : *it;
+    };
+
+    if (!configured_tag.isEmpty()) {
+        if (const QString exact = find_exact(configured_tag); !exact.isEmpty())
+            return exact;
+    } else {
+        for (const QString &system_tag : QLocale::system().uiLanguages()) {
+            if (const QString exact = find_exact(system_tag); !exact.isEmpty())
+                return exact;
+
+            for (const QString &candidate : available_tags) {
+                if (system_tag.startsWith(candidate + QLatin1Char('-'), Qt::CaseInsensitive))
+                    return candidate;
+            }
+        }
+    }
+
+    const QLocale requested = configured_tag.isEmpty() ? QLocale::system() : QLocale(configured_tag);
+    for (const QString &candidate : available_tags) {
+        if (QLocale(candidate).language() == requested.language())
+            return candidate;
+    }
+
+    return find_exact(QStringLiteral("en"));
+}
+
 } // namespace
 
 std::span<const UiLanguageOption> ui_language_options(const fs::path &static_assets_path) {
@@ -129,14 +165,22 @@ bool apply_ui_language(QApplication &app, std::string_view configured_tag, const
 
     s_translator = std::make_unique<QTranslator>();
 
-    const auto locale = configured_tag.empty()
-        ? QLocale::system()
-        : QLocale(QString::fromUtf8(configured_tag.data(), static_cast<int>(configured_tag.size())));
+    const QSet<QString> available_tags = available_translation_tags(static_assets_path);
+    const QString requested_tag = QString::fromUtf8(configured_tag.data(), static_cast<int>(configured_tag.size()));
+    const QString language_tag = find_best_language_tag(available_tags, requested_tag);
+
+    QStringList language_tags { language_tag };
+    if (language_tag == QStringLiteral("zh-Hans"))
+        language_tags.append(QStringLiteral("zh_CN"));
+    if (language_tag != QStringLiteral("en"))
+        language_tags.append(QStringLiteral("en"));
 
     for (const QString &path : translation_search_paths(static_assets_path)) {
-        if (s_translator->load(locale, QStringLiteral("vita3k"), QStringLiteral("_"), path)) {
-            app.installTranslator(s_translator.get());
-            return true;
+        for (const QString &tag : language_tags) {
+            if (s_translator->load(QStringLiteral("vita3k_%1").arg(tag), path)) {
+                app.installTranslator(s_translator.get());
+                return true;
+            }
         }
     }
 

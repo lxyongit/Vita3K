@@ -47,6 +47,23 @@ bool has_installed_firmware_content(const fs::path &path) {
     return fs::exists(path) && fs::is_directory(path) && !fs::is_empty(path);
 }
 
+void repair_bundled_app_license(EmuEnvState &emuenv) {
+    if (!emuenv.io.title_id.starts_with("PCS") || emuenv.io.content_id.empty())
+        return;
+
+    const auto license_path = emuenv.vita_fs_path / "ux0/license" / emuenv.io.title_id / fmt::format("{}.rif", emuenv.io.content_id);
+    if (fs::is_regular_file(license_path))
+        return;
+
+    const auto bundled_license = emuenv.vita_fs_path / "ux0/app" / emuenv.io.app_path / "sce_sys/package/work.bin";
+    if (!fs::is_regular_file(bundled_license))
+        return;
+
+    LOG_WARN("Installed license is missing for '{}'; restoring it from '{}'.", emuenv.io.title_id, bundled_license);
+    if (!copy_license(emuenv, bundled_license))
+        LOG_ERROR("Failed to restore the bundled license for '{}'.", emuenv.io.title_id);
+}
+
 } // namespace
 
 void reset_perf_metrics(EmuEnvState &emuenv) {
@@ -254,6 +271,13 @@ bool setup_game_launch(EmuEnvState &emuenv, const std::string &app_path, const b
     if (!set_app_info(emuenv, app_path))
         return false;
 
+    const auto executable_path = emuenv.vita_fs_path / "ux0/app" / emuenv.io.app_path / EBOOT_PATH;
+    if (!fs::is_regular_file(executable_path)) {
+        LOG_ERROR("Cannot launch '{}': required executable '{}' is missing.", emuenv.io.title_id, executable_path);
+        return false;
+    }
+
+    repair_bundled_app_license(emuenv);
     get_license(emuenv, emuenv.io.title_id, emuenv.io.content_id);
     if (update_last_time_used)
         update_last_time_app_used(emuenv, app_path);

@@ -68,6 +68,8 @@ public class Emulator extends SDLActivity
 {
     private static final String TAG = "Vita3K";
     private static final long IME_RESTORE_DELAY_MS = 250L;
+    private static final int MAIN_FIRMWARE_MASK = 1 << 1;
+    private static final int FONT_FIRMWARE_MASK = 1 << 2;
     public static final String EXTRA_TITLE_ID = "title_id";
     public static final String EXTRA_GAME_TITLE = "game_title";
     private static final String APP_RESTART_PARAMETERS = "AppStartParameters";
@@ -200,7 +202,7 @@ public class Emulator extends SDLActivity
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        if (!ensureNativeSessionInitialized()) {
+        if (!ensureReadyForLaunch()) {
             finish();
             return;
         }
@@ -455,7 +457,7 @@ public class Emulator extends SDLActivity
             } catch (Throwable ignored) {
             }
             if (!isFinishing()) {
-                finish();
+                finishAffinity();
             }
         });
     }
@@ -1091,18 +1093,60 @@ public class Emulator extends SDLActivity
         }
     }
 
-    private boolean ensureNativeSessionInitialized() {
-        if (NativeLib.INSTANCE.isInitialized()) {
-            return true;
+    private boolean ensureReadyForLaunch() {
+        if (!ensureNativeSessionInitialized()) {
+            redirectToMainActivityForInitialization();
+            return false;
         }
 
-        final String storagePath = AppStorage.INSTANCE.storageRootPath(this);
-        final boolean initialized = NativeLib.INSTANCE.init(storagePath);
-        if (!initialized) {
-            Log.e(TAG, "Failed to initialize native session for direct emulator launch");
-            Toast.makeText(this, "Failed to initialize Vita3K.", Toast.LENGTH_LONG).show();
+        final int firmwareMask = NativeLib.INSTANCE.getFirmwareInstallStateMask();
+        final boolean hasRequiredFirmware = (firmwareMask & MAIN_FIRMWARE_MASK) != 0
+                && (firmwareMask & FONT_FIRMWARE_MASK) != 0;
+        if (!hasRequiredFirmware) {
+            redirectToMainActivityForInitialization();
+            return false;
         }
-        return initialized;
+
+        return true;
+    }
+
+    private boolean ensureNativeSessionInitialized() {
+        if (!NativeLib.INSTANCE.isInitialized()) {
+            final String storagePath = AppStorage.INSTANCE.storageRootPath(this);
+            if (!NativeLib.INSTANCE.init(storagePath)) {
+                Log.w(TAG, "Native session is not ready for direct emulator launch; redirecting to setup");
+                return false;
+            }
+        }
+
+        final String targetPath = AppStorage.INSTANCE.defaultStoragePath(this);
+        final String currentPath = NativeLib.INSTANCE.getCurrentEmulatorPath();
+        if (!new File(currentPath).getAbsolutePath().equals(new File(targetPath).getAbsolutePath())) {
+            if (!NativeLib.INSTANCE.setCurrentEmulatorPath(targetPath)) {
+                Log.e(TAG, "Failed to apply emulator storage path for direct launch: " + targetPath);
+                return false;
+            }
+            Log.i(TAG, "Applied emulator storage path for direct launch: " + targetPath);
+        }
+
+        return true;
+    }
+
+    private void redirectToMainActivityForInitialization() {
+        Intent intent = new Intent(this, MainActivity.class);
+        String titleId = getIntent().getStringExtra(EXTRA_TITLE_ID);
+        String gameTitle = getIntent().getStringExtra(EXTRA_GAME_TITLE);
+
+        if (titleId != null && !titleId.isEmpty()) {
+            intent.putExtra(EXTRA_TITLE_ID, titleId);
+        }
+        if (gameTitle != null && !gameTitle.isEmpty()) {
+            intent.putExtra(EXTRA_GAME_TITLE, gameTitle);
+        }
+
+        intent.putExtra(MainActivity.EXTRA_INITIAL_ROUTE, MainActivity.ROUTE_INITIAL_SETUP_MANUAL);
+        intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        startActivity(intent);
     }
 
     private void suspendForBackgroundIfNeeded() {

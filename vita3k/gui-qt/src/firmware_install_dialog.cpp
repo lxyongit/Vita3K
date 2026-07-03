@@ -21,6 +21,7 @@
 #include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QFileDialog>
+#include <QFile>
 #include <QLabel>
 #include <QMessageBox>
 #include <QProgressBar>
@@ -94,6 +95,7 @@ void FirmwareInstallDialog::run_install(const QString &path) {
     worker->moveToThread(thread);
 
     connect(thread, &QThread::started, worker, &FirmwareWorker::run);
+    connect(thread, &QThread::finished, worker, &QObject::deleteLater);
 
     connect(worker, &FirmwareWorker::progress, this, [bar](float pct) {
         const int v = static_cast<int>(pct);
@@ -101,11 +103,9 @@ void FirmwareInstallDialog::run_install(const QString &path) {
     });
 
     connect(worker, &FirmwareWorker::finished, this, [this, worker, thread, path](bool success) {
+        const QString ver = worker->fw_version();
         thread->quit();
         thread->wait();
-
-        const QString ver = worker->fw_version();
-        worker->deleteLater();
 
         setWindowFlags(windowFlags() | Qt::WindowCloseButtonHint);
         show();

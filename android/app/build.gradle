@@ -3,11 +3,25 @@ plugins {
 	id 'org.jetbrains.kotlin.plugin.compose'
 }
 
+
+// Load local keystore from android/key.properties when present
+def keystorePropertiesFile = rootProject.file('android/key.properties')
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
 def signingStorePath = System.getenv("SIGNING_STORE_PATH")
 def signingStorePassword = System.getenv("SIGNING_STORE_PASSWORD")
 def signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS")
 def signingKeyPassword = System.getenv("SIGNING_KEY_PASSWORD")
 def hasCiSigning = signingStorePath && signingStorePassword && signingKeyAlias && signingKeyPassword
+
+def signingStorePathLocal = keystoreProperties['storeFile']
+def signingStorePasswordLocal = keystoreProperties['storePassword']
+def signingKeyAliasLocal = keystoreProperties['keyAlias']
+def signingKeyPasswordLocal = keystoreProperties['keyPassword']
+def hasLocalSigning = signingStorePathLocal && signingStorePasswordLocal && signingKeyAliasLocal && signingKeyPasswordLocal
 
 android {
 	namespace = "org.vita3k.emulator"
@@ -19,14 +33,14 @@ android {
 	}
 
 	defaultConfig {
-		applicationId = "org.vita3k.emulator"
+		applicationId = "com.gzhuaiyun.vita3k"
 		minSdk = 28
 		targetSdk = 35
 		versionCode = 21
-		versionName = "0.2.1"
+		versionName = "0.2.1.1"
 
 		ndk {
-			abiFilters "arm64-v8a", "x86_64"
+			abiFilters "arm64-v8a"
 		}
 	}
 
@@ -37,6 +51,15 @@ android {
 				storePassword = signingStorePassword
 				keyAlias = signingKeyAlias
 				keyPassword = signingKeyPassword
+			}
+		}
+
+		local {
+			if (hasLocalSigning) {
+				storeFile = file(signingStorePathLocal)
+				storePassword = signingStorePasswordLocal
+				keyAlias = signingKeyAliasLocal
+				keyPassword = signingKeyPasswordLocal
 			}
 		}
 	}
@@ -73,7 +96,7 @@ android {
 			minifyEnabled = true
 			shrinkResources = true
 			proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-			signingConfig = hasCiSigning ? signingConfigs.ci : signingConfigs.debug
+			signingConfig = hasCiSigning ? signingConfigs.ci : (hasLocalSigning ? signingConfigs.local : signingConfigs.debug)
 		}
 	}
 

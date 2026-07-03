@@ -2497,13 +2497,6 @@ QGroupBox[flat=&quot;true&quot;]::title {
                     <widget class="QComboBox" name="ui_language_box"/>
                    </item>
                    <item>
-                    <widget class="QCheckBox" name="show_welcome">
-                     <property name="text">
-                      <string>Show welcome screen</string>
-                     </property>
-                    </widget>
-                   </item>
-                   <item>
                     <widget class="QCheckBox" name="warn_missing_firmware">
                      <property name="text">
                       <string>Warn when firmware is missing</string>

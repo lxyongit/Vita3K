@@ -6,16 +6,14 @@ import java.io.File
 internal object AppStorage {
     private const val PREFS_NAME = "vita3k_app"
     private const val KEY_INITIAL_SETUP_COMPLETED = "initial_setup_completed"
-    private const val DEFAULT_STORAGE_DIR_NAME = "vita"
+    private const val DEFAULT_EMULATOR_STORAGE_PATH = "/storage/emulated/0/rwEmulator/psv"
 
     fun storageRootPath(context: Context): String {
         return (context.getExternalFilesDir(null) ?: context.filesDir ?: File(context.cacheDir, "files")).absolutePath
     }
 
-    fun defaultStoragePath(context: Context): String {
-        val baseDir = File(storageRootPath(context))
-        return File(baseDir, DEFAULT_STORAGE_DIR_NAME).absolutePath
-    }
+    fun defaultStoragePath(@Suppress("UNUSED_PARAMETER") context: Context): String =
+        DEFAULT_EMULATOR_STORAGE_PATH
 
     fun isInitialSetupCompleted(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -27,4 +25,5 @@ internal object AppStorage {
             .putBoolean(KEY_INITIAL_SETUP_COMPLETED, completed)
             .apply()
     }
+
 }

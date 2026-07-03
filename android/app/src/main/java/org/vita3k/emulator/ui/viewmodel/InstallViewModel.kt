@@ -109,6 +109,11 @@ class InstallViewModel(application: Application) : AndroidViewModel(application)
         InstallServiceController.startFirmware(getApplication(), path)
     }
 
+    fun installFirmwareList(paths: List<String>) {
+        InstallServiceController.clearResult()
+        InstallServiceController.startFirmwareList(getApplication(), paths)
+    }
+
     fun onPkgPicked(path: String) {
         InstallServiceController.clearResult()
         pendingPkgLicensePath = null
@@ -194,9 +199,14 @@ class InstallViewModel(application: Application) : AndroidViewModel(application)
         pendingPkgLicensePath = null
     }
 
-    fun installArchive(path: String) {
+    fun installArchive(path: String, forceReinstall: Boolean = true): Long {
         InstallServiceController.clearResult()
-        InstallServiceController.startArchive(getApplication(), path)
+        return InstallServiceController.startArchive(getApplication(), path, forceReinstall)
+    }
+
+    fun installFirmwareThenArchive(firmwarePaths: List<String>, archivePath: String): Long {
+        InstallServiceController.clearResult()
+        return InstallServiceController.startFirmwareThenArchive(getApplication(), firmwarePaths, archivePath)
     }
 
     fun installArchiveFolder(paths: List<String>) {

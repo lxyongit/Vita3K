@@ -45,7 +45,6 @@
 #include <gui-qt/update_manager.h>
 #include <gui-qt/user_management_dialog.h>
 #include <gui-qt/vita_themes_dialog.h>
-#include <gui-qt/welcome_dialog.h>
 
 #include <app/functions.h>
 #include <archive.h>
@@ -100,6 +99,7 @@
 #include <QStyleFactory>
 #include <QStyleHints>
 #include <QToolBar>
+#include <QUrl>
 #include <QVariantAnimation>
 #include <QWidgetAction>
 #include <QtResource>
@@ -424,11 +424,6 @@ void MainWindow::initialize() {
 
     setup_toolbar();
 
-    connect(m_ui->welcome_dialog_action, &QAction::triggered, this, [this]() {
-        auto *welcome = new WelcomeDialog(emuenv, true, this);
-        welcome->open();
-    });
-
     connect(m_ui->trophy_collection_action, &QAction::triggered,
         this, &MainWindow::open_trophy_collection);
 
@@ -543,11 +538,6 @@ void MainWindow::initialize() {
 
     init_first_run_stylesheet();
     apply_stylesheet();
-
-    if (emuenv.cfg.show_welcome) {
-        WelcomeDialog welcome(emuenv, false, nullptr);
-        welcome.exec();
-    }
 
     if (m_update_manager) {
         const auto startup_mode = static_cast<UpdateStartupMode>(emuenv.cfg.check_for_updates_mode);

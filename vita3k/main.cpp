@@ -63,8 +63,10 @@
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_main.h>
 
+#include <array>
 #include <cstdlib>
 #include <optional>
+#include <utility>
 
 int main(int argc, char *argv[]) {
 #ifdef __APPLE__
@@ -200,6 +202,30 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    if (!app::has_firmware_installed(emuenv)) {
+        const std::array firmware_files {
+            std::pair{ "preinstall", &emuenv.cfg.preinstall_path },
+            std::pair{ "firmware", &emuenv.cfg.firmware_path },
+            std::pair{ "font", &emuenv.cfg.font_path },
+        };
+
+        for (const auto &[component, path] : firmware_files) {
+            if (!path->has_value())
+                continue;
+            if (!fs::is_regular_file(**path)) {
+                LOG_ERROR("Third-party {} firmware file does not exist: {}", component, (*path)->string());
+                continue;
+            }
+
+            LOG_INFO("Installing third-party {} firmware file: {}", component, (*path)->string());
+            if (install_pup(emuenv.vita_fs_path, **path, [](uint32_t progress) {
+                    LOG_INFO("Firmware installation progress: {}%", progress);
+                }).empty()) {
+                LOG_ERROR("Failed to install third-party {} firmware file: {}", component, (*path)->string());
+            }
+        }
+    }
+
     if (emuenv.cfg.controller_binds.empty() || (emuenv.cfg.controller_binds.size() != 15)
         || emuenv.cfg.controller_axis_binds.empty() || (emuenv.cfg.controller_axis_binds.size() != 6))
         app::reset_controller_binding(emuenv);
@@ -222,12 +248,25 @@ int main(int argc, char *argv[]) {
         std::string boot_title_id;
 
         if (is_archive) {
-            LOG_INFO("Installing archive from CLI: {}", cfg.content_path->string());
-            std::vector<ContentInfo> contents_info = install_archive(emuenv, *cfg.content_path);
+            LOG_INFO("Opening archive from CLI: {}", cfg.content_path->string());
+            // Archives may be passed for every launch by an external frontend.
+            // Keep an existing title intact and use its title ID for boot; only
+            // extract the archive when this title has not been installed yet.
+            const ReinstallCallback launch_installed_content = [](const std::string &title, const std::string &title_id) {
+                LOG_INFO("Archive content '{}' [{}] is already installed; launching without reinstalling.", title, title_id);
+                return false;
+            };
+            std::vector<ContentInfo> contents_info = install_archive(
+                emuenv, *cfg.content_path, nullptr, launch_installed_content);
             const auto content_index = std::find_if(contents_info.begin(), contents_info.end(), [](const ContentInfo &c) {
-                return c.category == "gd";
+                // Frontend ZIPs commonly place base content below app/<TITLE_ID>/.
+                // Some of those packages retain CATEGORY=gp in param.sfo even
+                // though their actual install target is ux0:app and they are
+                // directly launchable.
+                return c.state && !c.title_id.empty()
+                    && (c.category == "gd" || c.path.starts_with("app/"));
             });
-            if (content_index != contents_info.end() && content_index->state)
+            if (content_index != contents_info.end())
                 boot_title_id = content_index->title_id;
         } else if (is_directory) {
             LOG_INFO("Installing contents from CLI: {}", cfg.content_path->string());

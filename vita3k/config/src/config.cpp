@@ -156,6 +156,12 @@ static void check_members(Config &self, const Config &rhs) {
         self.pkg_path = rhs.pkg_path;
     if (rhs.pkg_zrif.has_value())
         self.pkg_zrif = rhs.pkg_zrif;
+    if (rhs.firmware_path.has_value())
+        self.firmware_path = rhs.firmware_path;
+    if (rhs.preinstall_path.has_value())
+        self.preinstall_path = rhs.preinstall_path;
+    if (rhs.font_path.has_value())
+        self.font_path = rhs.font_path;
 
     if (!rhs.config_path.empty())
         self.config_path = rhs.config_path;
@@ -338,7 +344,7 @@ ExitCode init_config(Config &cfg, int argc, char **argv, const Root &root_paths,
         ->group("Options");
 
     // Positional options
-    app.add_option("content-path", command_line.content_path, "Path to the app with a .vpk/.zip extension or folder of content to install & run")
+    app.add_option("content-path,--content-path", command_line.content_path, "Path to the app with a .vpk/.zip extension or folder of content to install & run")
         ->default_str({});
 
     // Grouped options
@@ -358,6 +364,15 @@ ExitCode init_config(Config &cfg, int argc, char **argv, const Root &root_paths,
     input->add_option("--deleted-id,-d", command_line.delete_title_id, "Title ID of installed app to delete")
         ->default_str({})->check(CLI::IsMember(get_file_set(cfg.get_vita_fs_path() / "ux0/app")))->group("Input");
     input->add_option("--firmware", command_line.pup_path, "Path to the firmware file (.pup extension) to install");
+    input->add_option("--firmware-path,--firmware_path", command_line.firmware_path,
+        "Main firmware PUP supplied by a third-party launcher")
+        ->default_str({})->group("Input");
+    input->add_option("--preinstall-path,--preinstall_path", command_line.preinstall_path,
+        "Preinstall firmware PUP supplied by a third-party launcher")
+        ->default_str({})->group("Input");
+    input->add_option("--font-path,--font_path", command_line.font_path,
+        "Font firmware PUP supplied by a third-party launcher")
+        ->default_str({})->group("Input");
     auto input_pkg = input->add_option("--pkg", command_line.pkg_path, "Path to the app file (.pkg extension) to install")
         ->default_str({})->group("Input");
     auto input_zrif = input->add_option("--zrif", command_line.pkg_zrif, "zrif to decode the app (base64 format)")

@@ -284,9 +284,11 @@
     <string name="install_failed_package">Package installation failed.</string>
     <string name="install_success_archive">Archive installed successfully.</string>
     <string name="install_failed_archive">Archive installation failed.</string>
+    <string name="install_failed_archive_detail">Archive installation failed.\n\nReason: %1$s</string>
     <string name="install_success_archive_batch">%1$d archive(s) installed successfully.</string>
     <string name="install_partial_archive_batch">Archive install complete. %1$d succeeded, %2$d failed.</string>
     <string name="install_failed_archive_batch">Archive installation failed for %1$d file(s).</string>
+    <string name="install_failed_archive_batch_detail">%1$s\n\nDetails:\n%2$s</string>
     <string name="install_success_license">License installed successfully.</string>
     <string name="install_failed_license">License installation failed.</string>
     <string name="install_failed_license_zrif">Failed to create license from zRIF key.</string>

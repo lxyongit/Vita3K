@@ -56,7 +56,7 @@ class EmulatorConfig {
     @JvmField var showMode: Boolean = false
     @JvmField var demoMode: Boolean = false
     @JvmField var sysButton: Int = 1
-    @JvmField var sysLang: Int = 1
+    @JvmField var sysLang: Int = 11
     @JvmField var sysDateFormat: Int = 2
     @JvmField var sysTimeFormat: Int = 0
     @JvmField var imeLangs: Long = 4L

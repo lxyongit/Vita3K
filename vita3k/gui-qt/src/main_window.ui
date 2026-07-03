@@ -90,7 +90,6 @@
     <property name="title">
      <string>Help</string>
     </property>
-    <addaction name="welcome_dialog_action"/>
     <addaction name="separator"/>
     <addaction name="check_for_updates_action"/>
     <addaction name="separator"/>
@@ -349,11 +348,6 @@
    </property>
    <property name="text">
     <string>Show Log</string>
-   </property>
-  </action>
-  <action name="welcome_dialog_action">
-   <property name="text">
-    <string>View Welcome Dialog</string>
    </property>
   </action>
   <action name="debug_threads_action">

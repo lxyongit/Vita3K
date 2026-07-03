@@ -32,13 +32,11 @@ add_library(gui-qt STATIC
     src/update_manager.cpp
     src/gui_language.cpp
     src/user_management_dialog.cpp
-    src/welcome_dialog.cpp
 
     src/main_window.ui
     src/about_dialog.ui
     src/controls_dialog.ui
     src/settings_dialog.ui
-    src/welcome_dialog.ui
 
     include/gui-qt/main_window.h
     include/gui-qt/about_dialog.h
@@ -77,7 +75,6 @@ add_library(gui-qt STATIC
     include/gui-qt/update_manager.h
     include/gui-qt/gui_language.h
     include/gui-qt/user_management_dialog.h
-    include/gui-qt/welcome_dialog.h
 
     "../resources.qrc"
 )
