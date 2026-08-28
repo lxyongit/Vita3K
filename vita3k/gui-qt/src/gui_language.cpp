@@ -169,7 +169,7 @@ bool apply_ui_language(QApplication &app, std::string_view configured_tag, const
     const QString requested_tag = QString::fromUtf8(configured_tag.data(), static_cast<int>(configured_tag.size()));
     const QString language_tag = find_best_language_tag(available_tags, requested_tag);
 
-    QStringList language_tags { language_tag };
+    QStringList language_tags{ language_tag };
     if (language_tag == QStringLiteral("zh-Hans"))
         language_tags.append(QStringLiteral("zh_CN"));
     if (language_tag != QStringLiteral("en"))

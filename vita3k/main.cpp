@@ -203,7 +203,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (!app::has_firmware_installed(emuenv)) {
-        const std::array firmware_files {
+        const std::array firmware_files{
             std::pair{ "preinstall", &emuenv.cfg.preinstall_path },
             std::pair{ "firmware", &emuenv.cfg.firmware_path },
             std::pair{ "font", &emuenv.cfg.font_path },
