@@ -70,6 +70,7 @@ fun AppNavigation(
     installViewModel: InstallViewModel,
     settingsViewModel: SettingsViewModel,
     userManagementViewModel: UserManagementViewModel,
+    onCreateAppShortcut: (AppInfo) -> Unit,
     initialRoute: String? = null,
     onAppLaunch: (AppInfo) -> Unit
 ) {

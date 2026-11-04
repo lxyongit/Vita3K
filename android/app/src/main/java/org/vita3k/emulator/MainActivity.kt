@@ -175,6 +175,7 @@ class MainActivity : AppCompatActivity() {
                     installViewModel = installViewModel,
                     settingsViewModel = settingsViewModel,
                     userManagementViewModel = userManagementViewModel,
+                    onCreateAppShortcut = { app -> createAppShortcut(app) },
                     initialRoute = initialRoute,
                     onAppLaunch = { app -> launchApp(app.titleId, app.title) }
                 )

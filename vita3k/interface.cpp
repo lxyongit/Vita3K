@@ -343,7 +343,7 @@ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &ar
         update_progress();
         bool state = install_archive_content(emuenv, zip, path, progress_callback, reinstall_callback);
         // Can't use emplace_back due to Clang 15 for macos
-        content_installed.push_back({ emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id, path, state });
+        content_installed.push_back({ emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id, path, {}, state });
     }
 
     fclose(vpk_fp);
