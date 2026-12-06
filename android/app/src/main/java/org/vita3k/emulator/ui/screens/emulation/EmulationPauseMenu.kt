@@ -131,7 +131,7 @@ private fun formatRestartRequiredSettings(
     context: android.content.Context,
     settings: List<RestartRequiredSetting>
 ): String = settings.joinToString(separator = "\n- ", prefix = "- ") { setting ->
-    context.getString(setting.labelResId)
+    org.vita3k.emulator.data.UiLanguages.localizedContext(context).getString(setting.labelResId)
 }
 
 @Composable

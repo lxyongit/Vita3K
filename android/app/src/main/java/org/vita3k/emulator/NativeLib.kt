@@ -136,7 +136,8 @@ object NativeLib {
         titleId: String,
         selfPath: String,
         args: Array<String>,
-        loadExecReason: Boolean
+        loadExecReason: Boolean,
+        emulatorStoragePath: String
     ): Boolean
     /** Returns true when the currently running app session is paused. */
     external fun isAppPaused(): Boolean

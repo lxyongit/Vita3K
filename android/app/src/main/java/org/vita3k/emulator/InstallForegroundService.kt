@@ -4,6 +4,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import org.vita3k.emulator.data.UiLanguages
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -15,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import org.vita3k.emulator.data.AppStorage
 import org.vita3k.emulator.data.InstallRepository
 import org.vita3k.emulator.ui.viewmodel.DeleteSourceOption
 import org.vita3k.emulator.ui.viewmodel.InstallResult
@@ -48,7 +50,7 @@ class InstallForegroundService : Service() {
             NOTIFICATION_ID,
             buildNotification(
                 InstallServiceController.state.value.statusMessage.ifBlank {
-                    getString(R.string.install_progress_title)
+                    UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_progress_title)
                 }
             )
         )
@@ -119,7 +121,7 @@ class InstallForegroundService : Service() {
     } catch (e: Exception) {
         InstallResult(
             status = InstallResultStatus.ERROR,
-            message = getString(R.string.install_error_generic, e.message ?: "")
+            message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_error_generic, e.message ?: "")
         )
     }
 
@@ -133,13 +135,13 @@ class InstallForegroundService : Service() {
         return if (version.isNotEmpty()) {
             InstallResult(
                 status = InstallResultStatus.SUCCESS,
-                message = getString(R.string.install_success_firmware, version),
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_success_firmware, version),
                 deleteOptions = deleteOptions
             )
         } else {
             InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_failed_firmware),
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_failed_firmware),
                 deleteOptions = deleteOptions
             )
         }
@@ -155,7 +157,7 @@ class InstallForegroundService : Service() {
             val stepBase = (index * 100) / paths.size
             val stepSize = 100 / paths.size
             val version = InstallRepository.installFirmware(path) { pct, _ ->
-                onProgress(operationId, stepBase + (pct * stepSize / 100), getString(R.string.install_status_firmware) + " (${index + 1}/${paths.size})")
+                onProgress(operationId, stepBase + (pct * stepSize / 100), UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_status_firmware) + " (${index + 1}/${paths.size})")
             }
             if (version.isNotEmpty()) {
                 lastSuccessVersion = version
@@ -166,17 +168,17 @@ class InstallForegroundService : Service() {
         return if (failures == 0) {
             InstallResult(
                 status = InstallResultStatus.SUCCESS,
-                message = getString(R.string.install_success_firmware, lastSuccessVersion)
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_success_firmware, lastSuccessVersion)
             )
         } else if (failures < paths.size) {
             InstallResult(
                 status = InstallResultStatus.PARTIAL,
-                message = getString(R.string.install_success_firmware, lastSuccessVersion)
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_success_firmware, lastSuccessVersion)
             )
         } else {
             InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_failed_firmware)
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_failed_firmware)
             )
         }
     }
@@ -197,13 +199,13 @@ class InstallForegroundService : Service() {
         return if (success) {
             InstallResult(
                 status = InstallResultStatus.SUCCESS,
-                message = getString(R.string.install_success_package),
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_success_package),
                 deleteOptions = deleteOptions
             )
         } else {
             InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_failed_package),
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_failed_package),
                 deleteOptions = deleteOptions
             )
         }
@@ -219,7 +221,7 @@ class InstallForegroundService : Service() {
         )
         var failureDetail = ""
         val success = InstallRepository.installArchive(path, forceReinstall = forceReinstall) { pct, status ->
-            val progressStatus = status.ifBlank { getString(R.string.install_status_archive) }
+            val progressStatus = status.ifBlank { UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_status_archive) }
             if (isArchiveFailureDetail(progressStatus)) {
                 failureDetail = progressStatus
             }
@@ -228,7 +230,7 @@ class InstallForegroundService : Service() {
         return if (success) {
             InstallResult(
                 status = InstallResultStatus.SUCCESS,
-                message = getString(R.string.install_success_archive),
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_success_archive),
                 deleteOptions = deleteOptions
             )
         } else {
@@ -249,7 +251,7 @@ class InstallForegroundService : Service() {
         if (firmwarePaths.isEmpty() || archivePath.isBlank()) {
             return InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_error_generic, "missing install files")
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_error_generic, "missing install files")
             )
         }
 
@@ -261,7 +263,7 @@ class InstallForegroundService : Service() {
 
         firmwarePaths.forEachIndexed { index, path ->
             val firmwareName = File(path).name.ifBlank { path }
-            val stepStatus = "${getString(R.string.install_status_firmware)} (${index + 1}/${firmwarePaths.size}) $firmwareName"
+            val stepStatus = "${UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_status_firmware)} (${index + 1}/${firmwarePaths.size}) $firmwareName"
             InstallServiceController.updateProgress(operationId, ((index * 100f) / totalSteps).toInt(), stepStatus)
             val version = InstallRepository.installFirmware(path) { pct, status ->
                 val overall = ((index + (pct / 100f)) / totalSteps.toFloat()) * 100f
@@ -270,14 +272,14 @@ class InstallForegroundService : Service() {
             if (version.isEmpty()) {
                 return InstallResult(
                     status = InstallResultStatus.ERROR,
-                    message = getString(R.string.install_failed_firmware),
+                    message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_failed_firmware),
                     deleteOptions = deleteOptions
                 )
             }
         }
 
         val archiveName = File(archivePath).name.ifBlank { archivePath }
-        val archiveStatus = "${getString(R.string.install_status_archive)} $archiveName"
+        val archiveStatus = "${UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_status_archive)} $archiveName"
         InstallServiceController.updateProgress(
             operationId,
             ((firmwarePaths.size * 100f) / totalSteps).toInt(),
@@ -296,7 +298,7 @@ class InstallForegroundService : Service() {
         return if (success) {
             InstallResult(
                 status = InstallResultStatus.SUCCESS,
-                message = getString(R.string.install_success_archive),
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_success_archive),
                 deleteOptions = deleteOptions
             )
         } else {
@@ -312,7 +314,7 @@ class InstallForegroundService : Service() {
         if (paths.isEmpty()) {
             return InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_error_archive_folder_empty)
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_error_archive_folder_empty)
             )
         }
 
@@ -325,7 +327,7 @@ class InstallForegroundService : Service() {
 
         paths.forEachIndexed { index, path ->
             val archiveName = File(path).name.ifBlank { path }
-            val batchStatus = getString(
+            val batchStatus = UiLanguages.localizedContext(this@InstallForegroundService).getString(
                 R.string.install_status_archive_batch,
                 index + 1,
                 total,
@@ -355,13 +357,13 @@ class InstallForegroundService : Service() {
         return when {
             successCount == total -> InstallResult(
                 status = InstallResultStatus.SUCCESS,
-                message = getString(R.string.install_success_archive_batch, successCount),
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_success_archive_batch, successCount),
                 deleteOptions = deleteOptions
             )
             successCount > 0 -> InstallResult(
                 status = InstallResultStatus.PARTIAL,
                 message = archiveBatchFailureMessage(
-                    getString(R.string.install_partial_archive_batch, successCount, failureCount),
+                    UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_partial_archive_batch, successCount, failureCount),
                     failureDetails
                 ),
                 deleteOptions = deleteOptions
@@ -369,7 +371,7 @@ class InstallForegroundService : Service() {
             else -> InstallResult(
                 status = InstallResultStatus.ERROR,
                 message = archiveBatchFailureMessage(
-                    getString(R.string.install_failed_archive_batch, total),
+                    UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_failed_archive_batch, total),
                     failureDetails
                 ),
                 deleteOptions = deleteOptions
@@ -385,13 +387,13 @@ class InstallForegroundService : Service() {
         return if (success) {
             InstallResult(
                 status = InstallResultStatus.SUCCESS,
-                message = getString(R.string.install_success_license),
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_success_license),
                 deleteOptions = deleteOptions
             )
         } else {
             InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_failed_license),
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_failed_license),
                 deleteOptions = deleteOptions
             )
         }
@@ -402,12 +404,12 @@ class InstallForegroundService : Service() {
         return if (success) {
             InstallResult(
                 status = InstallResultStatus.SUCCESS,
-                message = getString(R.string.install_success_license)
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_success_license)
             )
         } else {
             InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_failed_license_zrif)
+                message = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_failed_license_zrif)
             )
         }
     }
@@ -419,30 +421,30 @@ class InstallForegroundService : Service() {
 
     private fun isArchiveFailureDetail(status: String): Boolean {
         return status.isNotBlank()
-            && status != getString(R.string.install_status_archive)
+            && status != UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_status_archive)
             && status != "Installing archive..."
-            && !status.startsWith(getString(R.string.install_status_archive).removeSuffix("\u2026"))
+            && !status.startsWith(UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_status_archive).removeSuffix("\u2026"))
             && !status.startsWith("Installing archive")
     }
 
     private fun archiveFailureMessage(detail: String): String =
         if (detail.isBlank()) {
-            getString(R.string.install_failed_archive)
+            UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_failed_archive)
         } else {
-            getString(R.string.install_failed_archive_detail, detail)
+            UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_failed_archive_detail, detail)
         }
 
     private fun archiveBatchFailureMessage(summary: String, details: List<String>): String =
         if (details.isEmpty()) {
             summary
         } else {
-            getString(R.string.install_failed_archive_batch_detail, summary, details.joinToString("\n"))
+            UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_failed_archive_batch_detail, summary, details.joinToString("\n"))
         }
 
     private fun buildNotification(status: String) =
         NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(getString(R.string.install_progress_title))
+            .setContentTitle(UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_progress_title))
             .setContentText(status)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -453,6 +455,7 @@ class InstallForegroundService : Service() {
                     this,
                     0,
                     Intent(this, MainActivity::class.java).apply {
+                        AppStorage.forwardLaunchRoot(this)
                         flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                     },
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -474,10 +477,10 @@ class InstallForegroundService : Service() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             NOTIFICATION_CHANNEL_ID,
-            getString(R.string.install_notification_channel_name),
+            UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_notification_channel_name),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = getString(R.string.install_notification_channel_desc)
+            description = UiLanguages.localizedContext(this@InstallForegroundService).getString(R.string.install_notification_channel_desc)
         }
         manager.createNotificationChannel(channel)
     }
@@ -518,7 +521,7 @@ class InstallForegroundService : Service() {
         }
 
         return DeleteSourceOption(
-            label = getString(labelResId),
+            label = UiLanguages.localizedContext(this@InstallForegroundService).getString(labelResId),
             paths = normalized
         )
     }

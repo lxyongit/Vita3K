@@ -1481,7 +1481,9 @@ private fun InterfaceSettingsSection(
         }
         SettingsScrollableChoiceField(
             title = uiLanguageTitle,
-            options = uiLanguageOptions.map { it.label },
+            options = uiLanguageOptions.map {
+                if (it.tag.isBlank()) stringResource(R.string.settings_language_system_default) else it.label
+            },
             selectedIndex = uiLanguageIndex,
             onSelect = { index -> onUpdate { userLang = uiLanguageOptions[index].tag } },
             help = SettingsHelpEntry(

@@ -106,7 +106,7 @@ Java_org_vita3k_emulator_NativeLib_requestAppQuit(JNIEnv *, jclass) {
 
 JNIEXPORT jboolean JNICALL
 Java_org_vita3k_emulator_NativeLib_requestAppRelaunch(JNIEnv *env, jclass, jstring title_id_str,
-    jstring self_path_str, jobjectArray args_array, jboolean load_exec_reason) {
+    jstring self_path_str, jobjectArray args_array, jboolean load_exec_reason, jstring storage_path_str) {
     auto *emuenv = get_emuenv();
     auto *controller = get_app_session_controller();
     if (!emuenv || !controller || !controller->has_active_session())
@@ -116,7 +116,8 @@ Java_org_vita3k_emulator_NativeLib_requestAppRelaunch(JNIEnv *env, jclass, jstri
         .app_path = title_id_str ? jstring_to_string(env, title_id_str) : emuenv->io.app_path,
         .self_path = self_path_str ? jstring_to_string(env, self_path_str) : std::string(),
         .argv = read_string_array(env, args_array),
-        .reason = load_exec_reason == JNI_TRUE ? AppLaunchReason::LoadExec : AppLaunchReason::User
+        .reason = load_exec_reason == JNI_TRUE ? AppLaunchReason::LoadExec : AppLaunchReason::User,
+        .emulator_storage_path = storage_path_str ? jstring_to_string(env, storage_path_str) : std::string()
     };
 
     if (launch_request.app_path.empty())

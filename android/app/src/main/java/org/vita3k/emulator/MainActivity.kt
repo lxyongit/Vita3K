@@ -16,6 +16,8 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.vita3k.emulator.data.AppRepository
 import org.vita3k.emulator.data.AppStorage
 import org.vita3k.emulator.data.FirmwareInstallState
@@ -52,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private var isStorageRequestInProgress = false
     private var autoInstallPupsStarted = false
     private var emulatorStoragePathApplied = false
+    private val storagePathMutex = Mutex()
 
     private sealed interface PendingExternalAction {
         val storagePath: String
@@ -157,6 +160,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppStorage.acceptLaunchRoot(intent)
 
         prepareFrontendRuntime()
         setTheme(R.style.Theme_Vita3K)
@@ -350,17 +354,7 @@ class MainActivity : AppCompatActivity() {
                 )
             }.collect { state ->
                 if (state.initialized && !emulatorStoragePathApplied) {
-                    val targetPath = AppStorage.defaultStoragePath(this@MainActivity)
-                    val currentPath = NativeLib.getCurrentEmulatorPath()
-                    if (File(currentPath).absolutePath == File(targetPath).absolutePath) {
-                        emulatorStoragePathApplied = true
-                    } else if (SettingsRepository.setCurrentEmulatorPath(targetPath)) {
-                        emulatorStoragePathApplied = true
-                        Log.i(TAG, "Applied emulator storage path: $targetPath")
-                        appsListViewModel.reloadAppsList()
-                    } else {
-                        Log.e(TAG, "Failed to apply emulator storage path: $targetPath")
-                    }
+                    applyEmulatorStoragePath()
                 }
                 processPendingExternalAction()
                 checkAndAutoInstallPups()
@@ -368,9 +362,31 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private suspend fun applyEmulatorStoragePath() = storagePathMutex.withLock {
+        val targetPath = AppStorage.defaultStoragePath(this)
+        val currentPath = NativeLib.getCurrentEmulatorPath()
+        if (File(currentPath).absolutePath == File(targetPath).absolutePath) {
+            emulatorStoragePathApplied = true
+        } else if (SettingsRepository.setCurrentEmulatorPath(targetPath)) {
+            emulatorStoragePathApplied = true
+            autoInstallPupsStarted = false
+            Log.i(TAG, "Applied emulator storage path: $targetPath")
+            appsListViewModel.reloadAppsList()
+        } else {
+            Log.e(TAG, "Failed to apply emulator storage path: $targetPath")
+        }
+    }
+
     private fun handleExternalIntent(intent: Intent?) {
+        AppStorage.acceptLaunchRoot(intent)
+        emulatorStoragePathApplied = false
         cachePendingExternalAction(intent)
-        processPendingExternalAction()
+        lifecycleScope.launch {
+            if (appsListViewModel.initialized) {
+                applyEmulatorStoragePath()
+            }
+            processPendingExternalAction()
+        }
     }
 
     private fun cachePendingExternalAction(intent: Intent?) {
@@ -449,6 +465,8 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+
+        if (!emulatorStoragePathApplied || appsListViewModel.loading) return
 
         if (action.requiresInstalledFirmware && !appsListViewModel.firmwareInstallState.hasRequiredComponents) {
             return
@@ -531,7 +549,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkAndAutoInstallPups() {
-        if (autoInstallPupsStarted) return
+        if (autoInstallPupsStarted || !emulatorStoragePathApplied) return
         if (!StorageAccess.hasStorageAccess(this)) return
         if (!appsListViewModel.initialized || appsListViewModel.loading) return
         val pendingInstall = pendingExternalAction as? PendingExternalAction.Install

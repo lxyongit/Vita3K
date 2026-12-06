@@ -1,8 +1,13 @@
 package org.vita3k.emulator.ui.theme
 
-import android.app.Activity
 import android.os.Build
 import androidx.compose.material3.*
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import org.vita3k.emulator.data.findHostActivity
+import org.vita3k.emulator.data.UiLanguages
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
@@ -48,7 +53,7 @@ fun Vita3KTheme(
     if (!view.isInEditMode) {
         val transparentSystemBar = Color.Transparent.toArgb()
         SideEffect {
-            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            val window = view.context.findHostActivity()?.window ?: return@SideEffect
             window.statusBarColor = transparentSystemBar
             window.navigationBarColor = transparentSystemBar
             WindowInsetsControllerCompat(window, view).apply {
@@ -62,10 +67,18 @@ fun Vita3KTheme(
         }
     }
 
-    MaterialTheme(
-        colorScheme = AppColorScheme,
-        content = content
-    )
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val languageRevision = UiLanguages.revision
+    val localizedContext = remember(context, configuration, languageRevision) {
+        UiLanguages.localizedContext(context)
+    }
+    CompositionLocalProvider(
+        LocalContext provides localizedContext,
+        LocalConfiguration provides localizedContext.resources.configuration
+    ) {
+        MaterialTheme(colorScheme = AppColorScheme, content = content)
+    }
 }
 
 /**

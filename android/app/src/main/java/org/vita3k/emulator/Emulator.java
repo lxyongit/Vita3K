@@ -56,6 +56,7 @@ import org.libsdl.app.VitaTextEdit;
 import org.libsdl.app.SDLSurface;
 import org.vita3k.emulator.data.AppStorage;
 import org.vita3k.emulator.data.NativeImeState;
+import org.vita3k.emulator.data.UiLanguages;
 import org.vita3k.emulator.overlay.InputOverlay;
 import org.vita3k.emulator.overlay.OverlayLayout;
 import org.vita3k.emulator.overlay.OverlayStore;
@@ -113,8 +114,14 @@ public class Emulator extends SDLActivity
         if (gameTitle != null && !gameTitle.isEmpty()) {
             intent.putExtra(EXTRA_GAME_TITLE, gameTitle);
         }
+        AppStorage.INSTANCE.forwardLaunchRoot(intent);
         intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         return intent;
+    }
+
+    @Override
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(UiLanguages.INSTANCE.localizedContext(base));
     }
 
     public InputOverlay getmOverlay() {
@@ -197,12 +204,17 @@ public class Emulator extends SDLActivity
         if (isSameLaunchRequest(currentIntent, intent) && NativeLib.INSTANCE.isAppRunning())
             return;
 
+        AppStorage.INSTANCE.acceptLaunchRoot(intent);
+        if (!NativeLib.INSTANCE.isAppRunning() && !ensureReadyForLaunch()) {
+            return;
+        }
         requestRelaunchFromIntent(intent);
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppStorage.INSTANCE.acceptLaunchRoot(getIntent());
         if (!ensureReadyForLaunch()) {
             finish();
             return;
@@ -1160,6 +1172,7 @@ public class Emulator extends SDLActivity
             intent.putExtra(EXTRA_GAME_TITLE, gameTitle);
         }
 
+        AppStorage.INSTANCE.forwardLaunchRoot(intent);
         intent.putExtra(MainActivity.EXTRA_INITIAL_ROUTE, MainActivity.ROUTE_INITIAL_SETUP_MANUAL);
         intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         startActivity(intent);
@@ -1222,7 +1235,9 @@ public class Emulator extends SDLActivity
             return false;
         }
 
-        return resolveCurrentTitleId(currentIntent).equals(resolveCurrentTitleId(intent));
+        return AppStorage.INSTANCE.emulatorPathForIntent(currentIntent)
+                .equals(AppStorage.INSTANCE.emulatorPathForIntent(intent))
+                && resolveCurrentTitleId(currentIntent).equals(resolveCurrentTitleId(intent));
     }
 
     private String resolveCurrentTitleId(Intent intent) {
@@ -1269,7 +1284,8 @@ public class Emulator extends SDLActivity
                     titleId != null ? titleId : "",
                     selfPath != null ? selfPath : "",
                     args != null ? args : new String[0],
-                    loadExecReason);
+                    loadExecReason,
+                    AppStorage.INSTANCE.defaultStoragePath(this));
         } catch (Throwable error) {
             Log.e(TAG, "Failed to request native relaunch", error);
         }

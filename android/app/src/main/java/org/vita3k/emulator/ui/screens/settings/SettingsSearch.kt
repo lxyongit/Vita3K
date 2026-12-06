@@ -16,6 +16,7 @@ internal fun rememberSettingsSearchEntries(
     showTurboModeOption: Boolean = showCustomDriverOptions
 ): List<SettingsSearchEntry> {
     val context = LocalContext.current
+    val resources = context.resources
     val configuration = LocalConfiguration.current
 
     fun help(
@@ -24,8 +25,8 @@ internal fun rememberSettingsSearchEntries(
         scope: SettingsScope = SettingsScope.Both
     ): SettingsHelpEntry {
         return SettingsHelpEntry(
-            title = context.getString(titleRes),
-            body = context.getString(bodyRes),
+            title = resources.getString(titleRes),
+            body = resources.getString(bodyRes),
             scope = scope
         )
     }
@@ -37,10 +38,10 @@ internal fun rememberSettingsSearchEntries(
         scope: SettingsScope = SettingsScope.Both,
         keywords: String = ""
     ): SettingsSearchEntry {
-        val title = context.getString(titleRes)
-        val categoryLabel = context.getString(category.labelRes)
+        val title = resources.getString(titleRes)
+        val categoryLabel = resources.getString(category.labelRes)
         val helpEntry = bodyRes?.let { help(titleRes, it, scope) }
-        val searchableBody = bodyRes?.let { context.getString(it) }.orEmpty()
+        val searchableBody = bodyRes?.let { resources.getString(it) }.orEmpty()
         return SettingsSearchEntry(
             category = category,
             title = title,
@@ -52,7 +53,7 @@ internal fun rememberSettingsSearchEntries(
 
     val isVulkan = remember(backendRenderer) { isVulkanBackend(backendRenderer) }
 
-    return remember(context, configuration, isPerApp, isVulkan, showCustomDriverOptions, showTurboModeOption) { buildList {
+    return remember(context, resources, configuration, isPerApp, isVulkan, showCustomDriverOptions, showTurboModeOption) { buildList {
         add(entry(SettingsCategory.Core, R.string.settings_modules_mode, R.string.settings_modules_automatic_desc))
         add(entry(SettingsCategory.Core, R.string.settings_modules_list_title, keywords = "lle modules firmware"))
         add(entry(SettingsCategory.Cpu, R.string.settings_cpu_opt, R.string.settings_cpu_opt_desc))

@@ -1,5 +1,6 @@
 package org.vita3k.emulator.ui.viewmodel
 
+import org.vita3k.emulator.data.UiLanguages
 import android.app.Application
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,7 +21,7 @@ data class UserManagementResult(
 class UserManagementViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun str(resId: Int, vararg args: Any): String =
-        getApplication<Application>().getString(resId, *args)
+        UiLanguages.localizedContext(getApplication()).getString(resId, *args)
 
     var users by mutableStateOf<List<NativeUser>>(emptyList())
         private set

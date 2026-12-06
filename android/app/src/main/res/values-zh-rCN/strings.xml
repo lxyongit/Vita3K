@@ -745,4 +745,8 @@
     <string name="trophy_detail_earned_label">获得时间</string>
     <string name="trophy_detail_description_label">详情</string>
     <string name="trophy_not_yet_earned">尚未获得</string>
+    <string name="settings_language_system_default">跟随系统</string>
+    <string name="app_menu_create_shortcut">创建主屏幕快捷方式</string>
+    <string name="shortcut_create_requested">已发送创建快捷方式的请求。</string>
+    <string name="shortcut_create_unsupported">无法创建主屏幕快捷方式。</string>
 </resources>

@@ -1,5 +1,6 @@
 package org.vita3k.emulator.ui.viewmodel
 
+import org.vita3k.emulator.data.UiLanguages
 import android.app.Application
 import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
@@ -36,7 +37,7 @@ data class InstallResult(
 class InstallViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun str(@StringRes id: Int, vararg args: Any): String =
-        getApplication<Application>().getString(id, *args)
+        UiLanguages.localizedContext(getApplication()).getString(id, *args)
 
     var showInstallSheet by mutableStateOf(false)
         private set

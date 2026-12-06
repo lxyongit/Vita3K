@@ -52,6 +52,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import org.vita3k.emulator.MainActivity
+import org.vita3k.emulator.data.findHostActivity
 import org.vita3k.emulator.R
 import org.vita3k.emulator.data.CustomDriverLoadStatus
 import org.vita3k.emulator.data.RestartRequiredSetting
@@ -73,7 +74,7 @@ private fun formatRestartRequiredSettings(
     context: android.content.Context,
     settings: List<RestartRequiredSetting>
 ): String = settings.joinToString(separator = "\n- ", prefix = "- ") { setting ->
-    context.getString(setting.labelResId)
+    org.vita3k.emulator.data.UiLanguages.localizedContext(context).getString(setting.labelResId)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -120,14 +121,14 @@ fun SettingsRoute(
     var closeAfterRestartNotice by remember { mutableStateOf(false) }
 
     fun requestStorageFolderChange() {
-        val activity = context as? MainActivity ?: return
+        val activity = context.findHostActivity() as? MainActivity ?: return
         activity.requestStorageFolderChange { path ->
             path?.let { viewModel.changeStorageFolder(it, onStorageChanged) }
         }
     }
 
     fun requestCustomDriverInstall() {
-        val activity = context as? MainActivity ?: return
+        val activity = context.findHostActivity() as? MainActivity ?: return
         activity.requestFilePath(CUSTOM_DRIVER_MIME_TYPES) { path ->
             path?.let(viewModel::installCustomDriver)
         }
@@ -139,7 +140,7 @@ fun SettingsRoute(
     }
 
     fun pickCameraImage(isFront: Boolean) {
-        val activity = context as? MainActivity ?: return
+        val activity = context.findHostActivity() as? MainActivity ?: return
         pendingCameraImageTarget = isFront
         activity.requestFilePath(IMAGE_MIME_TYPES) { path ->
             val target = pendingCameraImageTarget

@@ -35,7 +35,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         if (NativeLib.isInitialized()) NativeLib.getDefaultConfig() else EmulatorConfig()
 
     private fun str(resId: Int, vararg args: Any): String =
-        getApplication<Application>().getString(resId, *args)
+        UiLanguages.localizedContext(getApplication()).getString(resId, *args)
 
     private var loadJob: Job? = null
     private var memoryMappingRefreshJob: Job? = null
@@ -602,6 +602,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         this.titleId = titleId
         currentStoragePath = snapshot.emulatorStoragePath
         hasCustomConfig = snapshot.hasCustomConfig
+        snapshot.config.userLang = UiLanguages.currentTag(getApplication())
         originalConfig = snapshot.config.copy()
         originalModulesList = snapshot.modulesList
         config = snapshot.config.copy()

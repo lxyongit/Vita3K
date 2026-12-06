@@ -43,6 +43,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import org.vita3k.emulator.Emulator
+import org.vita3k.emulator.data.findHostActivity
 import org.vita3k.emulator.NativeLib
 import org.vita3k.emulator.R
 import org.vita3k.emulator.data.NativeImeState
@@ -155,7 +156,7 @@ private fun NativeImeOverlay(
                             ) {
                                 TextButton(
                                     onClick = {
-                                        val activity = context as? Emulator
+                                        val activity = context.findHostActivity() as? Emulator
                                         if (activity != null) {
                                             activity.completeImeFromKeyboard(null)
                                         } else {

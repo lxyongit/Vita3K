@@ -25,6 +25,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import org.vita3k.emulator.MainActivity
+import org.vita3k.emulator.data.findHostActivity
 import org.vita3k.emulator.data.AppStorage
 import org.vita3k.emulator.data.AppInfo
 import org.vita3k.emulator.ui.screens.AppInfoSheet
@@ -77,7 +78,7 @@ fun AppNavigation(
     val navController = rememberNavController()
     val currentBackStackEntry by navController.currentBackStackEntryAsState()
     val context = LocalContext.current
-    val activity = context as? MainActivity
+    val activity = context.findHostActivity() as? MainActivity
     val requestedInitialRoute = initialRoute?.takeIf {
         MainActivity.isSettingsRoute(it) || isInitialSetupRoute(it)
     }

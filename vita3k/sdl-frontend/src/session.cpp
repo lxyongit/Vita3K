@@ -239,6 +239,14 @@ int run(EmuEnvState &emuenv, app::AppSessionController &session, AppLaunchReques
             SDL_Quit();
         };
 
+        if (!launch_request.emulator_storage_path.empty()
+            && fs::path(launch_request.emulator_storage_path) != emuenv.vita_fs_path
+            && !app::switch_emulator_path(emuenv, fs::path(launch_request.emulator_storage_path))) {
+            LOG_ERROR("Failed to switch emulator storage for relaunch.");
+            exit_code = -1;
+            break;
+        }
+
         LOG_INFO("Booting game '{}'", launch_request.app_path);
 
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD | SDL_INIT_HAPTIC | SDL_INIT_SENSOR | SDL_INIT_CAMERA)) {

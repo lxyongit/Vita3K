@@ -1,5 +1,6 @@
 package org.vita3k.emulator.ui.viewmodel
 
+import org.vita3k.emulator.data.UiLanguages
 import android.app.Application
 import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
@@ -26,10 +27,10 @@ import org.vita3k.emulator.data.ViewMode
 class AppsListViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun str(@StringRes id: Int, vararg args: Any): String =
-        getApplication<Application>().getString(id, *args)
+        UiLanguages.localizedContext(getApplication()).getString(id, *args)
 
     private fun qty(@PluralsRes id: Int, quantity: Int, vararg args: Any): String =
-        getApplication<Application>().resources.getQuantityString(id, quantity, *args)
+        UiLanguages.localizedContext(getApplication()).resources.getQuantityString(id, quantity, *args)
 
     private val _allApps = mutableListOf<AppInfo>()
     val apps = mutableStateListOf<AppInfo>()
@@ -106,8 +107,8 @@ class AppsListViewModel(application: Application) : AndroidViewModel(application
 
     fun reloadAppsList() {
         if (!initialized) return
+        loading = true
         viewModelScope.launch {
-            loading = true
             firmwareInstallState = AppRepository.getFirmwareInstallState()
             loadApps()
             loading = false

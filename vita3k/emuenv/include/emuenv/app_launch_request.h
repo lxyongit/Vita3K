@@ -33,4 +33,6 @@ struct AppLaunchRequest {
     AppLaunchReason reason = AppLaunchReason::User;
     // For ProcessExit, the code the guest exited with
     int exit_code = 0;
+    // Applied after stopping the previous session and before beginning the next launch.
+    std::string emulator_storage_path{};
 };
