@@ -59,9 +59,11 @@
 
 #include "patch/patch.h"
 
+#include <algorithm>
 #include <memory>
 #include <regex>
 #include <set>
+#include <utility>
 
 typedef std::shared_ptr<mz_zip_archive> ZipPtr;
 
@@ -194,7 +196,40 @@ static bool extract_entry_to_file(const ZipPtr &zip, const mz_uint index, const 
     return extracted;
 }
 
-static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, const std::vector<std::string> &entry_names, const std::string &content_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback) {
+struct ArchiveContentRoot {
+    std::string path;
+    bool has_mai_app_layout;
+};
+
+static bool archive_has_mai_app_layout(const ZipPtr &zip, const std::vector<std::string> &entry_names, const std::string &content_path) {
+    const auto normalized_path = "/" + string_utils::tolower(content_path);
+    if (!normalized_path.ends_with('/') || normalized_path.ends_with("_patch/")
+        || normalized_path.contains("/patch/") || normalized_path.contains("/addcont/") || normalized_path.contains("/theme/"))
+        return false;
+
+    const auto has_file = [&](const char *name) {
+        const auto entry_path = content_path + name;
+        mz_uint32 index;
+        mz_zip_archive_file_stat entry;
+        return mz_zip_reader_locate_file_v2(zip.get(), entry_path.c_str(), nullptr, MZ_ZIP_FLAG_CASE_SENSITIVE, &index)
+            && mz_zip_reader_file_stat(zip.get(), index, &entry)
+            && !entry.m_is_directory && entry.m_is_supported && entry.m_uncomp_size > 0;
+    };
+    const auto package_path = normalized_path.substr(1) + "sce_sys/package/";
+
+    // Merged Mai apps can retain a patch SFO alongside the original app files.
+    return has_file("sce_sys/param.sfo")
+        && has_file(EBOOT_PATH)
+        && has_file("mai_moe/eboot_origin.bin")
+        && has_file("mai_moe/mai.suprx")
+        && has_file("sce_sys/livearea/contents/template.xml")
+        && std::ranges::none_of(entry_names, [&](const std::string &name) {
+               return string_utils::tolower(name).starts_with(package_path);
+           });
+}
+
+static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, const std::vector<std::string> &entry_names, const ArchiveContentRoot &root, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback) {
+    const auto &content_path = root.path;
     std::string sfo_path = "sce_sys/param.sfo";
     std::string theme_path = "theme.xml";
     vfs::FileBuffer buffer, theme;
@@ -203,10 +238,16 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
     const std::string theme_root_name = fallback_theme_root_name(content_path);
 
     auto output_path{ emuenv.vita_fs_path / "ux0" };
+    bool install_as_mai_app = false;
     if (mz_zip_reader_extract_file_to_callback(zip.get(), (content_path + sfo_path).c_str(), &write_to_buffer, &buffer, 0)) {
         if (!sfo::get_param_info(emuenv.app_info, buffer, emuenv.cfg.sys_lang)) {
             LOG_ERROR("{}{} is not a readable param.sfo, not installing it", content_path, sfo_path);
             return false;
+        }
+        install_as_mai_app = root.has_mai_app_layout && emuenv.app_info.app_category == "gp";
+        if (install_as_mai_app) {
+            LOG_INFO("Installing merged Mai app [{}] from archive root '{}'", emuenv.app_info.app_title_id, content_path);
+            emuenv.app_info.app_category = "gd";
         }
         if (!set_content_path(emuenv, is_theme, output_path))
             return false;
@@ -306,6 +347,12 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
         }
     }
 
+    if (install_as_mai_app && !fs::is_regular_file(output_path / EBOOT_PATH, error)) {
+        LOG_ERROR("Merged Mai app [{}] is missing {}", emuenv.app_info.app_title_id, EBOOT_PATH);
+        remove_partial_install();
+        return false;
+    }
+
     if (fs::exists(output_path / "sce_sys/package/") && emuenv.app_info.app_title_id.starts_with("PCS")) {
         update_progress();
         if (!is_nonpdrm(emuenv, output_path)) {
@@ -340,30 +387,37 @@ static std::vector<std::string> get_archive_entry_names(const ZipPtr &zip) {
     return names;
 }
 
-static std::vector<std::string> get_archive_contents_path(const std::vector<std::string> &entry_names) {
-    std::vector<std::string> content_path;
+static std::vector<ArchiveContentRoot> get_archive_content_roots(const ZipPtr &zip, const std::vector<std::string> &entry_names, const fs::path &archive_path) {
+    std::vector<ArchiveContentRoot> roots;
     std::string sfo_path = "sce_sys/param.sfo";
     std::string theme_path = "theme.xml";
+    const bool archive_is_named_as_patch = string_utils::tolower(fs_utils::path_to_utf8(archive_path.stem())).ends_with("_patch");
 
-    for (std::string m_filename : entry_names) {
+    for (const auto &m_filename : entry_names) {
         if (m_filename.contains("sce_module/steroid.suprx")) {
             LOG_CRITICAL("A Vitamin dump was detected, aborting installation...");
 #ifdef __ANDROID__
             // SDL_ShowAndroidToast("Vitamin dumps are not supported!", 1, -1, 0, 0);
 #endif
-            content_path.clear();
-            break;
+            return {};
         }
 
         const auto is_content = m_filename.contains(sfo_path) || m_filename.contains(theme_path);
         if (is_content) {
             const auto content_type = m_filename.contains(sfo_path) ? sfo_path : theme_path;
-            m_filename.erase(m_filename.find(content_type));
-            vector_utils::push_if_not_exists(content_path, m_filename);
+            auto content_path = m_filename.substr(0, m_filename.find(content_type));
+            if (std::ranges::find(roots, content_path, &ArchiveContentRoot::path) != roots.end())
+                continue;
+
+            const bool has_mai_app_layout = !archive_is_named_as_patch && archive_has_mai_app_layout(zip, entry_names, content_path);
+            roots.push_back({ std::move(content_path), has_mai_app_layout });
         }
     }
 
-    return content_path;
+    std::stable_partition(roots.begin(), roots.end(), [](const ArchiveContentRoot &root) {
+        return root.has_mai_app_layout;
+    });
+    return roots;
 }
 
 std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &archive_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback) {
@@ -395,13 +449,13 @@ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &ar
 
     // Read once: each content looks through every entry for its own files
     const auto entry_names = get_archive_entry_names(zip);
-    const auto content_path = get_archive_contents_path(entry_names);
-    if (content_path.empty()) {
+    const auto roots = get_archive_content_roots(zip, entry_names, archive_path);
+    if (roots.empty()) {
         fclose(vpk_fp);
         return {};
     }
 
-    const auto count = static_cast<float>(content_path.size());
+    const auto count = static_cast<float>(roots.size());
     float current = 0.f;
     const auto update_progress = [&]() {
         if (progress_callback)
@@ -410,12 +464,12 @@ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &ar
     update_progress();
 
     std::vector<ContentInfo> content_installed{};
-    for (auto &path : content_path) {
+    for (const auto &root : roots) {
         current++;
         update_progress();
-        bool state = install_archive_content(emuenv, zip, entry_names, path, progress_callback, reinstall_callback);
+        const bool state = install_archive_content(emuenv, zip, entry_names, root, progress_callback, reinstall_callback);
         // Can't use emplace_back due to Clang 15 for macos
-        content_installed.push_back({ emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id, path, {}, state });
+        content_installed.push_back({ emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id, root.path, {}, state });
     }
 
     fclose(vpk_fp);
