@@ -110,6 +110,16 @@ struct SceGxmDepthStencilSurface {
 
 static_assert(sizeof(SceGxmDepthStencilSurface) == 5 * sizeof(uint32_t));
 
+// returns whether the scene can really load the depth/stencil, a surface nothing was stored to has nothing to load
+inline bool resolve_depth_stencil_load(bool &has_stored_data, const SceGxmDepthStencilSurface &surface) {
+    const bool effective_load = surface.force_load && has_stored_data;
+    if (surface.force_store)
+        has_stored_data = true;
+    else if (!surface.force_load)
+        has_stored_data = false;
+    return effective_load;
+}
+
 struct SceGxmContextParams {
     Ptr<void> hostMem;
     uint32_t hostMemSize;
@@ -174,9 +184,6 @@ struct SceGxmSyncObject {
 
     // timestamp for the last time the object was displayed
     std::atomic<uint32_t> last_display;
-
-    // last signal operation done, given using the global timestamp
-    uint32_t last_operation_global = 0;
 
     // Set during emulated app shutdown to release any waiters blocked on this sync object.
     bool being_deleted = false;
@@ -273,9 +280,13 @@ struct GxmContextState {
     Ptr<void> memory_callback_userdata;
 
     // Visibility buffer
+    Ptr<uint32_t> visibility_buffer;
+    uint32_t visibility_stride = 0;
     bool visibility_enable = false;
-    uint32_t visibility_index;
+    uint32_t visibility_index = 0;
     bool visibility_is_increment = false;
+    bool back_visibility_enable = false;
+    bool back_visibility_used = false;
 
     bool active = false;
 };
@@ -351,6 +362,7 @@ struct SceGxmPrecomputedDraw {
     Ptr<const void> index_data;
     uint32_t vertex_count;
     uint32_t instance_count;
+    int32_t base_vertex;
 };
 
 struct SceGxmPrecomputedFragmentState {

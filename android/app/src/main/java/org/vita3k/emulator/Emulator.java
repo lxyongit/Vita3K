@@ -9,6 +9,8 @@ import android.graphics.BitmapFactory;
 import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.KeyEvent;
@@ -99,6 +101,8 @@ public class Emulator extends SDLActivity
     private boolean imeVisible;
     private boolean imeWasVisibleSinceRequest;
     private boolean suppressImeHiddenHandler;
+    // Posted even from the UI thread, so an IME state update never runs before one queued earlier
+    private final Handler imeStateHandler = new Handler(Looper.getMainLooper());
     private boolean restoreImeAfterPauseMenu;
     private long lastImeCompletionUptimeMs;
     private RelativeLayout.LayoutParams lastTextInputLayoutParams;
@@ -403,7 +407,7 @@ public class Emulator extends SDLActivity
             int caretIndex,
             boolean multiline,
             String enterLabel) {
-        runOnUiThread(() -> {
+        imeStateHandler.post(() -> {
             if (sessionViewModel == null) {
                 return;
             }
@@ -421,7 +425,7 @@ public class Emulator extends SDLActivity
     }
 
     public void clearNativeImeState() {
-        runOnUiThread(() -> {
+        imeStateHandler.post(() -> {
             if (sessionViewModel != null) {
                 sessionViewModel.updateImeState(null);
             }

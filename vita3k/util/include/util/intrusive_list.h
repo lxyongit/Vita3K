@@ -22,8 +22,17 @@
 #include <iterator>
 #include <type_traits>
 
-// A T's place in one IntrusiveList, a member of the T. A T in a list must stay where it is, so the
-// link can't be copied or moved, and it must leave the list before it is destroyed.
+// Picks the link member a list uses in its Ts. The list reads it only inside its methods, so T can
+// be incomplete where the list is declared, through a template like
+// template <class T> struct WaitLink : MemberLink<&T::wait_link> {}.
+template <auto Member>
+struct MemberLink {
+    static constexpr auto member = Member;
+};
+
+// A T's place in one IntrusiveList, a member of the T. Null when the T is in no list. linked() is
+// read under the lock that guards the list it joins. A T in a list must stay where it is, so the
+// link can't be copied or moved.
 template <class T>
 class IntrusiveLink {
 public:
@@ -34,30 +43,37 @@ public:
         assert(!linked());
     }
 
-    // Whether the T is in a list, which tells an unlinked T from a list's only one
     bool linked() const {
-        return list != nullptr;
+        return next != nullptr;
     }
 
 private:
-    template <class U, IntrusiveLink<U> U::*Hook>
+    template <class U, class Selector>
     friend class IntrusiveList;
 
     T *prev = nullptr;
     T *next = nullptr;
-    const void *list = nullptr;
 };
 
-// A doubly linked list of Ts that links them through their IntrusiveLink member Hook, so adding
-// and removing allocates nothing. It never owns or destroys its Ts, and the caller locks it.
-template <class T, IntrusiveLink<T> T::*Hook>
+// A circular doubly linked list of Ts through the link Selector picks, so adding and removing
+// allocates nothing. The first T's prev is the last one, and a list's only T points at itself. It
+// never owns or destroys its Ts, and the caller locks it.
+template <class T, class Selector>
 class IntrusiveList {
-    static_assert(Hook != nullptr);
+    static IntrusiveLink<T> &link(T &item) {
+        static_assert(std::is_same_v<decltype(Selector::member), IntrusiveLink<T> T::*const>);
+        return item.*Selector::member;
+    }
+    static const IntrusiveLink<T> &link(const T &item) {
+        return item.*Selector::member;
+    }
 
 public:
-    // Goes through the list in order, giving each T
+    // Goes through the list in order, giving each T. It stays valid while its T is in the list.
     template <bool Const>
     class Iterator {
+        using List = std::conditional_t<Const, const IntrusiveList, IntrusiveList>;
+
     public:
         using iterator_category = std::forward_iterator_tag;
         using value_type = T;
@@ -68,16 +84,16 @@ public:
         Iterator() = default;
 
         reference operator*() const {
-            assert(node);
             return *node;
         }
         pointer operator->() const {
-            assert(node);
             return node;
         }
+        // The last T leads back to the first, which is the end
         Iterator &operator++() {
-            assert(node);
             node = link(*node).next;
+            if (node == list->first)
+                node = nullptr;
             return *this;
         }
         Iterator operator++(int) {
@@ -90,11 +106,12 @@ public:
     private:
         friend class IntrusiveList;
 
-        Iterator(const IntrusiveList *owner, T *node)
-            : owner(owner)
+        Iterator(List *list, T *node)
+            : list(list)
             , node(node) {}
 
-        const IntrusiveList *owner = nullptr;
+        List *list = nullptr;
+        // Null at the end
         T *node = nullptr;
     };
 
@@ -102,7 +119,6 @@ public:
     using const_iterator = Iterator<true>;
 
     IntrusiveList() = default;
-    // Its Ts point at it, so it doesn't move
     IntrusiveList(const IntrusiveList &) = delete;
     IntrusiveList &operator=(const IntrusiveList &) = delete;
     ~IntrusiveList() {
@@ -110,76 +126,79 @@ public:
     }
 
     bool empty() const {
-        return head == nullptr;
+        return first == nullptr;
     }
     std::size_t size() const {
         return count;
     }
     iterator begin() {
-        return { this, head };
+        return iterator(this, first);
     }
     iterator end() {
-        return { this, nullptr };
+        return iterator(this, nullptr);
     }
     const_iterator begin() const {
-        return { this, head };
+        return const_iterator(this, first);
     }
     const_iterator end() const {
-        return { this, nullptr };
+        return const_iterator(this, nullptr);
     }
 
     T &front() {
-        assert(head);
-        return *head;
+        assert(!empty());
+        return *first;
     }
     const T &front() const {
-        assert(head);
-        return *head;
+        assert(!empty());
+        return *first;
     }
 
-    // Adds value, which must be in no list, before position
-    void insert(iterator position, T &value) {
-        assert(position.owner == this);
-        IntrusiveLink<T> &node = link(value);
+    // Adds item, which must be in no list through this link, before position, and returns where it is
+    iterator insert(iterator position, T &item) {
+        assert(position.list == this);
+        IntrusiveLink<T> &node = link(item);
         assert(!node.linked());
-        T *const next = position.node;
-        T *const prev = next ? link(*next).prev : tail;
-        node.prev = prev;
-        node.next = next;
-        node.list = this;
-        (prev ? link(*prev).next : head) = &value;
-        (next ? link(*next).prev : tail) = &value;
         ++count;
+        if (!first) {
+            node.prev = &item;
+            node.next = &item;
+            first = &item;
+            return iterator(this, &item);
+        }
+        // The end is behind the last T, which is in front of the first
+        T &next = position.node ? *position.node : *first;
+        node.prev = link(next).prev;
+        node.next = &next;
+        link(*node.prev).next = &item;
+        link(next).prev = &item;
+        if (position.node == first)
+            first = &item;
+        return iterator(this, &item);
     }
-    void push_back(T &value) {
-        insert(end(), value);
+    void push_back(T &item) {
+        insert(end(), item);
     }
 
-    // Takes value out of the list, and returns whether it was in it. Removing a T that is in no list
-    // does nothing, while one in another list asserts.
-    bool remove(T &value) {
-        IntrusiveLink<T> &node = link(value);
+    // Takes item out of the list if it is in it. item must be in this list or in none through this
+    // link.
+    void remove(T &item) {
+        IntrusiveLink<T> &node = link(item);
         if (!node.linked())
-            return false;
-        assert(node.list == this);
-        (node.prev ? link(*node.prev).next : head) = node.next;
-        (node.next ? link(*node.next).prev : tail) = node.prev;
+            return;
+        --count;
+        if (node.next == &item) {
+            first = nullptr;
+        } else {
+            link(*node.prev).next = node.next;
+            link(*node.next).prev = node.prev;
+            if (first == &item)
+                first = node.next;
+        }
         node.prev = nullptr;
         node.next = nullptr;
-        node.list = nullptr;
-        --count;
-        return true;
     }
 
 private:
-    static IntrusiveLink<T> &link(T &value) {
-        return value.*Hook;
-    }
-    static const IntrusiveLink<T> &link(const T &value) {
-        return value.*Hook;
-    }
-
-    T *head = nullptr;
-    T *tail = nullptr;
+    T *first = nullptr;
     std::size_t count = 0;
 };

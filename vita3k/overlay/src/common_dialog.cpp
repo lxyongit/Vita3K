@@ -26,8 +26,6 @@
 #include <util/string_utils.h>
 #include <util/system.h>
 
-#include <SDL3/SDL_timer.h>
-
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -68,7 +66,7 @@ void submit_ime_dialog(DialogState &dialog) {
 
         const std::string utf8 = string_utils::utf16_to_utf8(dialog.active_ime->str);
         snprintf(dialog.ime.text, sizeof(dialog.ime.text), "%s", utf8.c_str());
-        dialog.active_ime->event_id = SCE_IME_EVENT_PRESS_ENTER;
+        dialog.active_ime->events.push_back(SCE_IME_EVENT_PRESS_ENTER);
     }
 
     dialog.ime.status = SCE_IME_DIALOG_BUTTON_ENTER;
@@ -79,7 +77,7 @@ void submit_ime_dialog(DialogState &dialog) {
 void cancel_ime_dialog(DialogState &dialog) {
     if (dialog.active_ime) {
         std::lock_guard lock(dialog.active_ime->mutex);
-        dialog.active_ime->event_id = SCE_IME_EVENT_PRESS_CLOSE;
+        dialog.active_ime->events.push_back(SCE_IME_EVENT_PRESS_CLOSE);
     }
 
     dialog.ime.status = SCE_IME_DIALOG_BUTTON_CLOSE;
@@ -402,8 +400,7 @@ bool common_dialog_overlay::poll_dialog(DialogState &dialog, int date_format, in
 
     // Trophy setup auto-completion
     if (m_active_type == TROPHY_SETUP_DIALOG) {
-        const uint64_t now = SDL_GetTicks();
-        if (now >= dialog.trophy.tick) {
+        if (std::chrono::steady_clock::now() >= dialog.trophy.done) {
             dialog.status = SCE_COMMON_DIALOG_STATUS_FINISHED;
             dialog.result = SCE_COMMON_DIALOG_RESULT_OK;
             clear_all();
@@ -1048,8 +1045,6 @@ void common_dialog_overlay::build_ime_dialog(DialogState &dialog) {
 }
 
 void common_dialog_overlay::build_trophy_setup(DialogState &dialog) {
-    m_trophy_tick = dialog.trophy.tick;
-
     const int16_t card_x = static_cast<int16_t>((k_vw - k_trophy_card_w) / 2);
     const int16_t card_y = static_cast<int16_t>((k_vh - k_trophy_card_h) / 2);
 

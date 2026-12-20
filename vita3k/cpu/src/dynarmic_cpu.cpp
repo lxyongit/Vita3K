@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include "cpu/common.h"
+#include <cpu/arm.h>
 #include <cpu/impl/dynarmic_cpu.h>
 #include <cpu/state.h>
 #include <util/log.h>
@@ -93,6 +94,8 @@ static constexpr bool LOG_INVALID_ACCESS = false;
 // Why the JIT halts, as the mask Run() and Step() return
 static constexpr Dynarmic::HaltReason HALT_STOP = Dynarmic::HaltReason::UserDefined1;
 static constexpr Dynarmic::HaltReason HALT_RETURN = Dynarmic::HaltReason::UserDefined2;
+static constexpr Dynarmic::HaltReason HALT_BREAKPOINT = Dynarmic::HaltReason::UserDefined3;
+static constexpr Dynarmic::HaltReason HALT_FAULT = Dynarmic::HaltReason::UserDefined4;
 static constexpr Dynarmic::HaltReason HALT_IMPORT = Dynarmic::HaltReason::UserDefined8;
 
 class ArmDynarmicCallback : public Dynarmic::A32::UserCallbacks {
@@ -105,7 +108,9 @@ public:
     std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A32::VAddr addr) override {
         if (cpu.log_mem)
             LOG_TRACE("Instruction fetch at address 0x{:X}", addr);
-        if (addr < KiB(4))
+        // Code can't run from a page that isn't mapped, like the null pages or a block that was
+        // freed, and the fetch ends the app
+        if (!is_valid_addr_len(cpu.mem, addr, sizeof(uint32_t)))
             return std::nullopt;
         return MemoryRead32(addr);
     }
@@ -124,14 +129,12 @@ public:
         }
     }
 
-    // Logs and returns true if guest code may not access addr
-    bool invalid_access(const char *access, Dynarmic::A32::VAddr addr) {
+    // Logs the access to addr and stops the guest code with a fault
+    void fault(const char *access, Dynarmic::A32::VAddr addr) {
         MemState &mem = cpu.mem;
-        if (addr >= mem.host_page_size && is_valid_addr(mem, addr))
-            return false;
         const uint32_t pc = cpu.get_pc();
         if (LOG_INVALID_ACCESS) {
-            LOG_ERROR("Invalid {} at 0x{:x}\n{}", access, addr, cpu.save_context().description());
+            LOG_ERROR("Invalid {} at 0x{:x}\n{}", access, addr, cpu.get_context().description());
             if (pc < mem.host_page_size)
                 LOG_CRITICAL("PC is 0x{:x}", pc);
             else
@@ -141,13 +144,15 @@ public:
         } else {
             LOG_ERROR("Invalid {} at 0x{:x} by thread {} (pc 0x{:x})", access, addr, cpu.thread_id, pc);
         }
-        return true;
+        cpu.jit->HaltExecution(HALT_FAULT);
     }
 
     template <typename T>
     T MemoryRead(Dynarmic::A32::VAddr addr) {
-        if (invalid_access("read", addr))
+        if (!is_valid_addr_len(cpu.mem, addr, sizeof(T))) {
+            fault("read", addr);
             return 0;
+        }
         const T ret = *Ptr<T>(addr).get(cpu.mem);
         if (cpu.log_mem) {
             LOG_TRACE("Read uint{}_t at address: 0x{:x}, val = 0x{:x}", sizeof(T) * 8, addr, ret);
@@ -173,8 +178,10 @@ public:
 
     template <typename T>
     void MemoryWrite(Dynarmic::A32::VAddr addr, T value) {
-        if (invalid_access("write", addr))
+        if (!is_valid_addr_len(cpu.mem, addr, sizeof(T))) {
+            fault("write", addr);
             return;
+        }
         *Ptr<T>(addr).get(cpu.mem) = value;
         if (cpu.log_mem) {
             LOG_TRACE("Write uint{}_t at addr: 0x{:x}, val = 0x{:x}", sizeof(T) * 8, addr, value);
@@ -199,8 +206,11 @@ public:
 
     template <typename T>
     bool MemoryWriteExclusive(Dynarmic::A32::VAddr addr, T value, T expected) {
-        if (invalid_access("exclusive write", addr))
+        // An exclusive access also faults at an address that isn't a multiple of its size
+        if (addr % sizeof(T) != 0 || !is_valid_addr_len(cpu.mem, addr, sizeof(T))) {
+            fault("exclusive write", addr);
             return false;
+        }
         const bool result = Ptr<T>(addr).atomic_compare_and_swap(cpu.mem, value, expected);
         if (cpu.log_mem) {
             LOG_TRACE("Write uint{}_t at addr: 0x{:x}, val = 0x{:x}, expected = 0x{:x}", sizeof(T) * 8, addr, value, expected);
@@ -225,19 +235,19 @@ public:
     }
 
     void InterpreterFallback(Dynarmic::A32::VAddr addr, size_t num_insts) override {
-        LOG_ERROR("Unimplemented instruction at address {}:\n{}", log_hex(addr), cpu.save_context().description());
+        LOG_ERROR("Unimplemented instruction at address {}:\n{}", log_hex(addr), cpu.get_context().description());
     }
 
     void ExceptionRaised(uint32_t pc, Dynarmic::A32::Exception exception) override {
         switch (exception) {
         case Dynarmic::A32::Exception::Breakpoint:
-            cpu.break_ = true;
-            cpu.jit->HaltExecution(HALT_STOP);
-            cpu.set_pc(cpu.is_thumb_mode() ? pc | 1 : pc);
+            cpu.jit->HaltExecution(HALT_BREAKPOINT);
+            cpu.set_pc(cpu.is_thumb_mode() ? pc | arm::THUMB_BIT : pc);
             break;
         case Dynarmic::A32::Exception::NoExecuteFault:
-            LOG_CRITICAL("PC is 0x{:x}, stopping thread {}\n{}", pc, cpu.thread_id, cpu.save_context().description());
-            [[fallthrough]];
+            LOG_CRITICAL("PC is 0x{:x} in thread {}, ending the app\n{}", pc, cpu.thread_id, cpu.get_context().description());
+            cpu.jit->HaltExecution(HALT_FAULT);
+            break;
         case Dynarmic::A32::Exception::WaitForInterrupt:
             cpu.jit->HaltExecution(HALT_RETURN);
             break;
@@ -250,20 +260,20 @@ public:
         case Dynarmic::A32::Exception::Yield:
             break;
         case Dynarmic::A32::Exception::UndefinedInstruction:
-            LOG_WARN("Undefined instruction at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryReadCode(pc).value(), cpu.disassemble(pc, nullptr));
+            LOG_WARN("Undefined instruction at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryRead32(pc), cpu.disassemble(pc, nullptr));
             InterpreterFallback(pc, 1);
             break;
         case Dynarmic::A32::Exception::UnpredictableInstruction:
-            LOG_WARN("Unpredictable instruction at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryReadCode(pc).value(), cpu.disassemble(pc, nullptr));
+            LOG_WARN("Unpredictable instruction at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryRead32(pc), cpu.disassemble(pc, nullptr));
             InterpreterFallback(pc, 1);
             break;
         case Dynarmic::A32::Exception::DecodeError:
-            LOG_WARN("Decode error at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryReadCode(pc).value(), cpu.disassemble(pc, nullptr));
+            LOG_WARN("Decode error at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryRead32(pc), cpu.disassemble(pc, nullptr));
             InterpreterFallback(pc, 1);
             break;
         default:
             LOG_WARN("Unknown exception {} Raised at pc = 0x{:x}", static_cast<size_t>(exception), pc);
-            LOG_TRACE("at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryReadCode(pc).value(), cpu.disassemble(pc, nullptr));
+            LOG_TRACE("at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryRead32(pc), cpu.disassemble(pc, nullptr));
         }
     }
 
@@ -292,7 +302,7 @@ std::unique_ptr<Dynarmic::A32::Jit> DynarmicCPU::make_jit() {
     }
     config.hook_hint_instructions = true;
     config.global_monitor = &shared_monitor;
-    config.coprocessors[15] = cp15;
+    config.coprocessors[arm::CP15] = cp15;
     config.processor_id = processor_id;
     config.optimizations = cpu_opt ? Dynarmic::all_safe_optimizations : Dynarmic::no_optimizations;
     config.enable_cycle_counting = false;
@@ -310,40 +320,33 @@ DynarmicCPU::DynarmicCPU(MemState &mem, SceUID thread_id, std::size_t processor_
 
 DynarmicCPU::~DynarmicCPU() = default;
 
-std::optional<uint32_t> DynarmicCPU::execute(GuestBoundary &boundary, bool from_kernel_call) {
-    GuestResume resume = boundary.checkpoint({ .after_kernel_call = from_kernel_call });
-    while (resume != GuestResume::leave) {
-        const bool stepped = resume == GuestResume::step;
-        Dynarmic::HaltReason reason;
-        if (stepped) {
-            reason = jit->Step();
-        } else {
-            break_ = false;
-            // Run until the JIT stops for something other than a step or a cache invalidation
-            do {
-                reason = jit->Run();
-            } while (reason == Dynarmic::HaltReason::Step || reason == Dynarmic::HaltReason::CacheInvalidation);
-        }
-        const bool kernel_call = Dynarmic::Has(reason, HALT_IMPORT);
-        // A run that halted stopped at the return address, and a step never returns
-        const bool returned = !stepped && Dynarmic::Has(reason, HALT_RETURN);
-        if (kernel_call) {
-            // The import's NID is the word after the SVC
-            boundary.call_import(*Ptr<uint32_t>(get_pc() + 4).get(mem));
-            shared_monitor.ClearProcessor(processor_id);
-        }
-        if (abort_pending.exchange(false))
-            boundary.dispatch_abort(abort_fault_addr.load());
-        // A breakpoint in a nested call counts too, so break_ is read after the import and the handler
-        resume = boundary.checkpoint({ .after_kernel_call = kernel_call, .debugger_stop = stepped || break_, .returned = returned });
-        if (returned)
-            return get_reg(0);
+GuestExit DynarmicCPU::run(RunMode mode) {
+    const bool step = mode == RunMode::single_step;
+    Dynarmic::HaltReason reason;
+    if (step) {
+        reason = jit->Step();
+    } else {
+        // Run until the JIT stops for something other than a step or a cache invalidation
+        do {
+            reason = jit->Run();
+        } while (reason == Dynarmic::HaltReason::Step || reason == Dynarmic::HaltReason::CacheInvalidation);
     }
-    return std::nullopt;
+    // The NID is the word after the SVC. A stepped SVC reports the debugger stop with it.
+    // A fault comes first, since the code up to an import ran on with the access left out
+    if (Dynarmic::Has(reason, HALT_FAULT))
+        return { GuestExit::Kind::fault };
+    if (Dynarmic::Has(reason, HALT_IMPORT))
+        return { GuestExit::Kind::import, *Ptr<uint32_t>(get_pc() + arm::ARM_INSTRUCTION_SIZE).get(mem), step };
+    // A run that halted stopped at the return address, and a step never returns
+    if (!step && Dynarmic::Has(reason, HALT_RETURN))
+        return { GuestExit::Kind::returned, get_reg(0) };
+    // A breakpoint, or a step that ran its instruction. A step that a pending stop request ended
+    // before its instruction has neither.
+    return { GuestExit::Kind::stopped, 0, Dynarmic::Has(reason, Dynarmic::HaltReason::Step | HALT_BREAKPOINT) };
 }
 
-bool DynarmicCPU::hit_breakpoint() {
-    return break_;
+void DynarmicCPU::clear_exclusive() {
+    shared_monitor.ClearProcessor(processor_id);
 }
 
 void DynarmicCPU::set_log_code(bool log) {
@@ -410,20 +413,22 @@ void DynarmicCPU::set_fpscr(uint32_t val) {
     jit->SetFpscr(val);
 }
 
-CPUContext DynarmicCPU::save_context() {
+CPUContext DynarmicCPU::get_context() {
     CPUContext ctx;
     ctx.cpu_registers = jit->Regs();
     ctx.fpu_registers = std::bit_cast<std::array<float, 64>>(jit->ExtRegs());
     ctx.fpscr = jit->Fpscr();
     ctx.cpsr = jit->Cpsr();
+    ctx.tpidrurw = cp15->tpidrurw;
     return ctx;
 }
 
-void DynarmicCPU::load_context(const CPUContext &ctx) {
+void DynarmicCPU::set_context(const CPUContext &ctx) {
     jit->Regs() = ctx.cpu_registers;
     jit->ExtRegs() = std::bit_cast<std::array<uint32_t, 64>>(ctx.fpu_registers);
     jit->SetCpsr(ctx.cpsr);
     jit->SetFpscr(ctx.fpscr);
+    cp15->tpidrurw = ctx.tpidrurw;
 }
 
 float DynarmicCPU::get_float_reg(uint8_t idx) {

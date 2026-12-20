@@ -24,6 +24,8 @@
 
 #include <pugixml.hpp>
 
+#include <fstream>
+
 namespace np::trophy {
 Context::Context(const CommunicationID &comm_id, IOState *io, const SceUID trophy_stream, const std::string &output_progress_path)
     : comm_id(comm_id)
@@ -161,7 +163,7 @@ static constexpr std::uint32_t TROPHY_USR_MAGIC = 0x12D5819A;
 
 void Context::save_trophy_progress_file() {
     // Open the file
-    const SceUID output = open_file(*io, trophy_progress_output_file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, vita_fs_path, "save_trophy_progress");
+    const SceUID output = open_file(*io, trophy_progress_output_file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, IO_MODE_WRITABLE, vita_fs_path, "save_trophy_progress");
 
     auto write_stuff = [&](const void *data, std::uint32_t amount) -> int {
         return write_file(output, data, amount, *io, "save_trophy_progress_file");
@@ -353,6 +355,17 @@ bool Context::get_trophy_set(std::string &name, std::string &detail) {
     return !name.empty() && !detail.empty();
 }
 
+static bool file_has_content(const fs::path &path, const std::vector<uint8_t> &content) {
+    std::error_code ec;
+    if (fs::file_size(path, ec) != content.size() || ec)
+        return false;
+
+    std::ifstream file(path, std::ios::binary);
+    std::vector<uint8_t> existing(content.size());
+    file.read(reinterpret_cast<char *>(existing.data()), static_cast<std::streamsize>(existing.size()));
+    return file && existing == content;
+}
+
 int Context::install_trophy_conf(IOState *io, const fs::path &vita_fs_path, const std::string &np_com_id) {
     auto trophy_conf_path = device::construct_normalized_path(VitaIoDevice::ux0, "user/" + io->user_id + "/trophy/conf/" + np_com_id);
 
@@ -367,7 +380,11 @@ int Context::install_trophy_conf(IOState *io, const fs::path &vita_fs_path, cons
         copy_file_data_from_trophy_file(file.filename.c_str(), &buf[0], &size);
 
         auto trophy_conf_file = trophy_conf_path + file.filename;
-        const SceUID trophy_conf_id = open_file(*io, trophy_conf_file.c_str(), SCE_O_WRONLY | SCE_O_CREAT, vita_fs_path, "install_trophy_context");
+        // the files only change with the game, rewriting them on every launch is slow on some file systems
+        if (file_has_content(expand_path(*io, trophy_conf_file.c_str(), vita_fs_path), buf))
+            continue;
+
+        const SceUID trophy_conf_id = open_file(*io, trophy_conf_file.c_str(), SCE_O_WRONLY | SCE_O_CREAT, IO_MODE_WRITABLE, vita_fs_path, "install_trophy_context");
 
         write_file(trophy_conf_id, buf.data(), size, *io, "install_trophy_context");
 
@@ -405,7 +422,7 @@ np::trophy::ContextHandle create_trophy_context(NpState &np, IOState *io, const 
     const auto trophy_file_path = device::construct_normalized_path(VitaIoDevice::app0, "sce_sys/trophy/" + unique_trophy_folder + "TROPHY.TRP");
 
     // Try to open the file
-    const SceUID trophy_file = open_file(*io, trophy_file_path.c_str(), SCE_O_RDONLY, vita_fs_path, "create_trophy_context");
+    const SceUID trophy_file = open_file(*io, trophy_file_path.c_str(), SCE_O_RDONLY, 0, vita_fs_path, "create_trophy_context");
     if (trophy_file < 0) {
         TROPHY_RET_ERROR(TROPHY_CONTEXT_FILE_NON_EXIST);
     }
@@ -416,7 +433,7 @@ np::trophy::ContextHandle create_trophy_context(NpState &np, IOState *io, const 
 
     create_dir(*io, trophy_progress_save_file.c_str(), 0, vita_fs_path, "create_trophy_context", true);
     trophy_progress_save_file += "TROPUSR.DAT";
-    const SceUID trophy_progress_file_inp = open_file(*io, trophy_progress_save_file.c_str(), SCE_O_RDONLY, vita_fs_path, "create_trophy_context");
+    const SceUID trophy_progress_file_inp = open_file(*io, trophy_progress_save_file.c_str(), SCE_O_RDONLY, 0, vita_fs_path, "create_trophy_context");
 
     np::trophy::Context *new_context = nullptr;
 

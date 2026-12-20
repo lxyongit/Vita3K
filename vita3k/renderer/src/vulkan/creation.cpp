@@ -53,13 +53,21 @@ VKContext::VKContext(VKState &state, MemState &mem)
     vertex_info_uniform_buffer.alignment = uniform_alignment;
     fragment_info_uniform_buffer.alignment = uniform_alignment;
 
+    vertex_stream_ring_buffer.name = "vertex streams";
+    index_stream_ring_buffer.name = "indices";
+    vertex_uniform_stream_ring_buffer.name = "vertex uniforms";
+    fragment_uniform_stream_ring_buffer.name = "fragment uniforms";
+    vertex_info_uniform_buffer.name = "vertex info";
+    fragment_info_uniform_buffer.name = "fragment info";
+    for (vkutil::RingBuffer *ring : rings())
+        ring->make_room = [this]() { return wait_oldest_submission(); };
+    // bound per draw, so they can grow when a single scene does not fit
+    vertex_stream_ring_buffer.max_capacity = MiB(256);
+    index_stream_ring_buffer.max_capacity = MiB(256);
+
     if (state.features.enable_memory_mapping) {
         // use the default buffer
         std::fill_n(vertex_stream_buffers, SCE_GXM_MAX_VERTEX_STREAMS, state.default_buffer.buffer);
-
-        // also initialize the gpu wait thread
-        if (!state.gpu_request_wait_thread.joinable())
-            state.gpu_request_wait_thread = std::thread(&VKState::wait_thread_function, &state, std::cref(mem));
     } else {
         // these are not needed when using memory mapping
         vertex_stream_ring_buffer.create();
@@ -151,6 +159,12 @@ VKContext::VKContext(VKState &state, MemState &mem)
 }
 
 VKContext::~VKContext() {
+    // The GPU may still run these submissions, and they use this context's descriptor sets and buffers
+    for (const PendingSubmission &submission : pending_submissions) {
+        if (state.device.waitForFences(1, &submission.fence, VK_TRUE, std::numeric_limits<uint64_t>::max()) != vk::Result::eSuccess)
+            LOG_ERROR("Could not wait for a submission before destroying the context");
+    }
+    std::erase(state.contexts, this);
     for (auto pool : visibility_query_pools)
         state.device.destroy(pool);
     visibility_buffers.clear();
@@ -165,17 +179,12 @@ VKContext::~VKContext() {
 
 VKRenderTarget::VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &params)
     : device(state.device)
+    , state(state)
     , color(static_cast<uint32_t>(params.width * state.res_multiplier), static_cast<uint32_t>(params.height * state.res_multiplier), vk::Format::eR8G8B8A8Unorm)
     , depthstencil(static_cast<uint32_t>(params.width * state.res_multiplier), static_cast<uint32_t>(params.height * state.res_multiplier), state.deep_stencil_use) {
     width = static_cast<uint32_t>(params.width * state.res_multiplier);
     height = static_cast<uint32_t>(params.height * state.res_multiplier);
 
-    vk::ImageUsageFlags color_usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eInputAttachment;
-    if (state.features.support_shader_interlock)
-        color_usage |= vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eStorage;
-    else
-        color_usage |= vk::ImageUsageFlagBits::eTransientAttachment;
-    color.init_image(color_usage);
     if (params.multisampleMode == SCE_GXM_MULTISAMPLE_4X) {
         // the depth buffer may need to be 4x bigger if we use a texture without downscale
         depthstencil.width *= 2;
@@ -184,24 +193,8 @@ VKRenderTarget::VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &p
 
     depthstencil.init_image(vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eTransientAttachment);
 
-    if (state.features.use_mask_bit) {
-        mask = vkutil::Image(depthstencil.width, depthstencil.height, vk::Format::eR8G8B8A8Unorm);
-        mask.init_image(vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst);
-
-        vk::FramebufferCreateInfo mask_info{
-            .renderPass = state.pipeline_cache.retrieve_mask_render_pass(),
-            .width = mask.width,
-            .height = mask.height,
-            .layers = 1
-        };
-        mask_info.setAttachments(mask.view);
-        mask_framebuffer = device.createFramebuffer(mask_info);
-    }
-
     // transition images to their right state
     vk::CommandBuffer cmd_buffer = vkutil::create_single_time_command(state.device, state.general_command_pool);
-    // color
-    color.transition_to_discard(cmd_buffer, vkutil::ImageLayout::ColorAttachmentReadWrite);
     // depth stencil
     depthstencil.transition_to_discard(cmd_buffer, vkutil::ImageLayout::DepthStencilAttachment, vkutil::ds_subresource_range);
     {
@@ -231,6 +224,36 @@ VKRenderTarget::VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &p
     }
 }
 
+void VKRenderTarget::ensure_color(vk::CommandBuffer cmd_buffer) {
+    if (color.image)
+        return;
+
+    vk::ImageUsageFlags color_usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eInputAttachment;
+    if (state.features.support_shader_interlock)
+        color_usage |= vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eStorage;
+    else
+        color_usage |= vk::ImageUsageFlagBits::eTransientAttachment;
+    color.init_image(color_usage);
+    color.transition_to_discard(cmd_buffer, vkutil::ImageLayout::ColorAttachmentReadWrite);
+}
+
+void VKRenderTarget::ensure_mask() {
+    if (mask.image || !state.features.use_mask_bit)
+        return;
+
+    mask = vkutil::Image(depthstencil.width, depthstencil.height, vk::Format::eR8G8B8A8Unorm);
+    mask.init_image(vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst);
+
+    vk::FramebufferCreateInfo mask_info{
+        .renderPass = state.pipeline_cache.retrieve_mask_render_pass(),
+        .width = mask.width,
+        .height = mask.height,
+        .layers = 1
+    };
+    mask_info.setAttachments(mask.view);
+    mask_framebuffer = device.createFramebuffer(mask_info);
+}
+
 VKRenderTarget::~VKRenderTarget() {
     device.destroy(mask_framebuffer);
     for (auto &fence : fences)
@@ -240,6 +263,8 @@ VKRenderTarget::~VKRenderTarget() {
 
 bool create(VKState &state, std::unique_ptr<Context> &context, MemState &mem) {
     context = std::make_unique<VKContext>(state, mem);
+    // only a fully constructed context is registered, the destructor unregisters it
+    state.contexts.push_back(static_cast<VKContext *>(context.get()));
     return true;
 }
 

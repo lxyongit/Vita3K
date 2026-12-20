@@ -51,6 +51,9 @@ struct Viewport {
 struct VKState : public renderer::State {
     MemState *mem;
 
+    // every live context, they all use the fences of the frames
+    std::vector<VKContext *> contexts;
+
     // 0 = automatic, > 0 = order in instance.enumeratePhysicalDevices
     int gpu_idx;
 
@@ -120,9 +123,12 @@ struct VKState : public renderer::State {
     uint64_t last_frame_waited = 0;
 
     vkutil::Image default_image;
+    // bound in place of the mask of the render targets which have none
+    vkutil::Image default_mask;
     vkutil::Buffer default_buffer;
 
     bool support_fsr = false;
+    bool support_unclamped_depth = false;
     // support for the VK_KHR_uniform_buffer_standard_layout extension, needed for memory mapping and texture viewport
     bool support_standard_layout = false;
     bool support_rasterized_order_access = false;
@@ -163,7 +169,7 @@ struct VKState : public renderer::State {
     // return the matching buffer and offset for the memory location
     std::tuple<vk::Buffer, uint32_t> get_matching_mapping(const Ptr<void> address);
     // return the GPU buffer device address matching this one
-    uint64_t get_matching_device_address(const Address address);
+    uintptr_t get_matching_device_address(const Address address);
 #ifdef __ANDROID__
     bool support_custom_drivers() override;
     void set_turbo_mode(bool set) override;
@@ -171,7 +177,8 @@ struct VKState : public renderer::State {
     std::string_view get_gpu_name() override;
     uint32_t get_gpu_version() override;
 
-    void precompile_shader(const ShadersHash &hash) override;
+    void precompile_shader(const ShadersHash &hash, const Config &cfg) override;
+    void precompile_shaders(const std::vector<ShadersHash> &hashes, const Config &cfg, const PrecompileProgress &on_progress) override;
     void preclose_action() override;
 
     inline FrameObject &frame() {

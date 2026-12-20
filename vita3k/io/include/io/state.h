@@ -21,20 +21,26 @@
 #include <io/types.h>
 #include <io/util.h>
 
+#include <array>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 
 // Class for all needed information to access files on Vita3K.
 class FileStats : public VitaStats {
-    // Shared file pointer
+    // Host file pointer
     FilePtr wrapped_file;
 
 public:
+    std::mutex mutex;
+    bool closed = false;
+    // Set while the entry is read only, guarded by IOState::write_mutex once the file is listed
+    bool read_only = false;
+
     // Constructor used for files
     // Based on https://codereview.stackexchange.com/questions/4679/
-    explicit FileStats(const char *vita, const std::string &t, const fs::path &file, const int open) {
-        wrapped_file = create_shared_file(file, open);
-
+    explicit FileStats(const char *vita, const std::string &t, const fs::path &file, const int open, FilePtr stream)
+        : wrapped_file(std::move(stream)) {
         file_info.vita_loc = vita;
         file_info.translated = t;
         file_info.sys_loc = file;
@@ -60,10 +66,17 @@ public:
         return wrapped_file.get();
     }
 
+    int close() {
+        FILE *const stream = wrapped_file.release();
+        return stream ? std::fclose(stream) : 0;
+    }
+
     // File functions
     SceOff read(void *input_data, int element_size, SceSize element_count) const;
     SceOff write(const void *data, SceSize size, int count) const;
-    int truncate(const SceSize size) const;
+    int truncate(SceOff size) const;
+    // Writes the buffered data out to the host disk
+    int sync() const;
     bool seek(SceOff offset, SceIoSeekMode seek_mode) const;
     SceOff tell() const;
 };
@@ -74,6 +87,8 @@ class DirStats : public VitaStats {
     DirPtr dir_ptr;
 
 public:
+    std::mutex mutex;
+
     DirStats(const char *vita, const std::string &t, const fs::path &file, DirPtr ptr) {
         dir_ptr = std::move(ptr);
 
@@ -95,8 +110,8 @@ public:
 };
 
 using TtyFiles = std::map<SceUID, TtyType>;
-using StdFiles = std::map<SceUID, FileStats>;
-using DirEntries = std::map<SceUID, DirStats>;
+using StdFiles = std::map<SceUID, std::shared_ptr<FileStats>>;
+using DirEntries = std::map<SceUID, std::shared_ptr<DirStats>>;
 
 struct IOState {
     struct DevicePaths {
@@ -116,16 +131,25 @@ struct IOState {
     std::string user_name;
 
     bool redirect_stdio;
+    // Homebrew retains its existing device-root exception independently of the SELF access level.
+    bool game_level = true;
+    bool system_io = false;
 
-    SceUID next_fd = 0;
+    mutable std::mutex fd_mutex;
+    // A descriptor is a UID, so 0 is never one
+    SceUID next_fd = 1;
     TtyFiles tty_files;
     StdFiles std_files;
+    // The stdin, stdout and stderr the process opens at its start
+    std::array<SceUID, 3> stdio_fds{};
     DirEntries dir_entries;
 
     std::unordered_map<std::string, std::string> cachemap;
     bool case_isens_find_enabled = false;
 
     std::mutex overlay_mutex;
+    // Taken by every write and truncate, so an APPEND write goes to the end the other descriptors left
+    mutable std::mutex write_mutex;
     SceUID next_overlay_id = 1;
     // overlay in the order they should be applied
     std::vector<FiosOverlay> overlays;

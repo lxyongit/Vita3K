@@ -21,14 +21,27 @@
 
 #include <vector>
 
-struct Item {
-    int value;
-    IntrusiveLink<Item> first;
-    IntrusiveLink<Item> second;
+// A list declared while its T is incomplete, as the kernel's wait queues are
+struct Later;
+template <class T>
+struct LaterLink : MemberLink<&T::link> {};
+struct Holder {
+    IntrusiveList<Later, LaterLink<Later>> list;
+};
+struct Later {
+    IntrusiveLink<Later> link;
 };
 
-using List = IntrusiveList<Item, &Item::first>;
-using OtherList = IntrusiveList<Item, &Item::second>;
+struct Item {
+    explicit Item(int value)
+        : value(value) {}
+    int value;
+    IntrusiveLink<Item> link;
+    IntrusiveLink<Item> other_link;
+};
+
+using List = IntrusiveList<Item, MemberLink<&Item::link>>;
+using OtherList = IntrusiveList<Item, MemberLink<&Item::other_link>>;
 
 static std::vector<int> values(const List &list) {
     std::vector<int> result;
@@ -37,47 +50,133 @@ static std::vector<int> values(const List &list) {
     return result;
 }
 
-TEST(IntrusiveList, InsertAndRemove) {
-    Item a{ 1 }, b{ 2 }, c{ 3 };
+TEST(IntrusiveList, Empty) {
     List list;
     EXPECT_TRUE(list.empty());
+    EXPECT_EQ(list.size(), 0u);
+    EXPECT_EQ(list.begin(), list.end());
+}
 
-    list.push_back(a);
-    list.push_back(c);
+TEST(IntrusiveList, IncompleteType) {
+    Holder holder;
+    Later later;
+    holder.list.push_back(later);
+    EXPECT_EQ(&holder.list.front(), &later);
+    holder.list.remove(later);
+    EXPECT_TRUE(holder.list.empty());
+}
+
+TEST(IntrusiveList, InsertPositions) {
+    Item a{ 1 }, b{ 2 }, c{ 3 }, d{ 4 };
+    List list;
+    // Into an empty list, before the first, at the end and in the middle
+    list.push_back(b);
+    list.insert(list.begin(), a);
+    list.insert(list.end(), d);
     auto pos = list.begin();
     ++pos;
-    list.insert(pos, b);
-    EXPECT_EQ(values(list), (std::vector{ 1, 2, 3 }));
-    EXPECT_EQ(list.size(), 3u);
-
-    EXPECT_TRUE(list.remove(b));
-    EXPECT_FALSE(list.remove(b));
-    EXPECT_FALSE(b.first.linked());
-    EXPECT_EQ(values(list), (std::vector{ 1, 3 }));
-
-    list.insert(list.begin(), b);
-    EXPECT_EQ(list.front().value, 2);
+    ++pos;
+    list.insert(pos, c);
+    EXPECT_EQ(values(list), (std::vector{ 1, 2, 3, 4 }));
+    EXPECT_EQ(list.size(), 4u);
+    EXPECT_EQ(list.front().value, 1);
 
     // Removing through a post-incremented iterator keeps the iterator valid
     auto it = list.begin();
     while (it != list.end())
-        EXPECT_TRUE(list.remove(*it++));
+        list.remove(*it++);
     EXPECT_TRUE(list.empty());
 }
 
-TEST(IntrusiveList, TwoLinksOnOneItem) {
+TEST(IntrusiveList, Remove) {
+    Item a{ 1 }, b{ 2 }, c{ 3 }, d{ 4 };
+    List list;
+    for (Item *item : { &a, &b, &c, &d })
+        list.push_back(*item);
+
+    // The middle, the first, the last and the only one
+    list.remove(b);
+    EXPECT_FALSE(b.link.linked());
+    EXPECT_EQ(values(list), (std::vector{ 1, 3, 4 }));
+    list.remove(a);
+    EXPECT_EQ(values(list), (std::vector{ 3, 4 }));
+    EXPECT_EQ(list.front().value, 3);
+    list.remove(d);
+    EXPECT_EQ(values(list), (std::vector{ 3 }));
+    list.remove(c);
+    EXPECT_TRUE(list.empty());
+    EXPECT_EQ(list.size(), 0u);
+
+    // A list emptied can be used again
+    list.push_back(d);
+    list.push_back(a);
+    EXPECT_EQ(values(list), (std::vector{ 4, 1 }));
+    list.remove(d);
+    list.remove(a);
+}
+
+TEST(IntrusiveList, Linked) {
     Item a{ 1 }, b{ 2 };
-    List first;
-    OtherList second;
-    first.push_back(a);
-    second.push_back(b);
-    second.push_back(a);
+    List list;
+    list.push_back(a);
+    EXPECT_TRUE(a.link.linked());
+    EXPECT_FALSE(b.link.linked());
 
-    EXPECT_TRUE(first.remove(a));
-    EXPECT_FALSE(a.first.linked());
-    EXPECT_TRUE(a.second.linked());
-    EXPECT_EQ(second.front().value, 2);
+    // Removing a T that is in no list does nothing
+    list.remove(b);
+    EXPECT_EQ(list.size(), 1u);
+    EXPECT_EQ(values(list), (std::vector{ 1 }));
 
-    EXPECT_TRUE(second.remove(a));
-    EXPECT_TRUE(second.remove(b));
+    list.remove(a);
+    list.remove(a);
+    EXPECT_FALSE(a.link.linked());
+    EXPECT_TRUE(list.empty());
+}
+
+TEST(IntrusiveList, IteratorAtLastAfterInsertAtFront) {
+    // A T added in front isn't reached from the last one, which still leads to the end
+    Item a{ 1 }, b{ 2 }, c{ 3 }, d{ 4 };
+    List list;
+    for (Item *item : { &a, &b, &c })
+        list.push_back(*item);
+    auto it = list.begin();
+    ++it;
+    ++it;
+    EXPECT_EQ(it->value, 3);
+    list.insert(list.begin(), d);
+    ++it;
+    EXPECT_EQ(it, list.end());
+
+    // A T added behind the last one is reached
+    Item e{ 5 };
+    it = list.begin();
+    while (&*it != &c)
+        ++it;
+    list.push_back(e);
+    ++it;
+    EXPECT_EQ(it->value, 5);
+    EXPECT_EQ(values(list), (std::vector{ 4, 1, 2, 3, 5 }));
+
+    for (Item *item : { &a, &b, &c, &d, &e })
+        list.remove(*item);
+}
+
+TEST(IntrusiveList, TwoLinks) {
+    // Two links of one kind are separate, so a T can be in two lists at once
+    Item a{ 1 }, b{ 2 };
+    List list;
+    OtherList other;
+    list.push_back(a);
+    list.push_back(b);
+    other.push_back(b);
+    other.push_back(a);
+    EXPECT_EQ(values(list), (std::vector{ 1, 2 }));
+    EXPECT_EQ(other.front().value, 2);
+    list.remove(a);
+    EXPECT_FALSE(a.link.linked());
+    EXPECT_TRUE(a.other_link.linked());
+    EXPECT_EQ(other.size(), 2u);
+    list.remove(b);
+    other.remove(a);
+    other.remove(b);
 }

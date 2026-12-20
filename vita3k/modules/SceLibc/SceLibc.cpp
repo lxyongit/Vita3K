@@ -15,16 +15,24 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include "SceLibc.h"
+
 #include <module/module.h>
 
 #include <io/functions.h>
 #include <kernel/state.h>
+#include <rtc/rtc.h>
 #include <util/lock_and_find.h>
 #include <util/log.h>
 #include <util/tracy.h>
 
 #include <dlmalloc.h>
 #include <v3kprintf.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
 
 TRACY_MODULE_NAME(SceLibc);
 
@@ -123,8 +131,8 @@ EXPORT(int, _Stolx) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _Stoul) {
-    TRACY_FUNC(_Stoul);
+EXPORT(int, _Stoul, char *str) {
+    TRACY_FUNC(_Stoul, str);
     return UNIMPLEMENTED();
 }
 
@@ -208,19 +216,60 @@ EXPORT(int, __cxa_finalize) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, __cxa_guard_abort) {
-    TRACY_FUNC(__cxa_guard_abort);
-    return UNIMPLEMENTED();
+// Helper to read/write the 32-bit guard word in guest memory.
+static uint32_t load_guard_word(uint32_t *guard) {
+    return std::atomic_ref(*guard).load(std::memory_order_acquire);
 }
 
-EXPORT(int, __cxa_guard_acquire) {
-    TRACY_FUNC(__cxa_guard_acquire);
-    return UNIMPLEMENTED();
+static void store_guard_word(uint32_t *guard, uint32_t val, std::memory_order order) {
+    std::atomic_ref(*guard).store(val, order);
 }
 
-EXPORT(int, __cxa_guard_release) {
-    TRACY_FUNC(__cxa_guard_release);
-    return UNIMPLEMENTED();
+static bool compare_exchange_guard_word(uint32_t *guard, uint32_t &expected, uint32_t desired) {
+    return std::atomic_ref(*guard).compare_exchange_weak(expected, desired, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+EXPORT(void, __cxa_guard_abort, uint32_t *guard) {
+    TRACY_FUNC(__cxa_guard_abort, guard);
+
+    // The object construction failed. Reset the guard so a later attempt can
+    // run the initialization code again.
+    store_guard_word(guard, 0u, std::memory_order_release);
+}
+
+EXPORT(int, __cxa_guard_acquire, uint32_t *guard) {
+    TRACY_FUNC(__cxa_guard_acquire, guard);
+
+    constexpr uint32_t guard_initialized = 1u;
+    constexpr uint32_t guard_in_progress = 0x100u;
+
+    while (true) {
+        const uint32_t value = load_guard_word(guard);
+
+        if ((value & guard_initialized) != 0) {
+            return 0;
+        }
+
+        if ((value & guard_in_progress) != 0) {
+            // Another thread is constructing the object. Wait for it to finish
+            // before deciding whether initialization is now complete.
+            std::this_thread::yield();
+            continue;
+        }
+
+        uint32_t expected = value;
+        if (compare_exchange_guard_word(guard, expected, value | guard_in_progress)) {
+            return 1;
+        }
+    }
+}
+
+EXPORT(void, __cxa_guard_release, uint32_t *guard) {
+    TRACY_FUNC(__cxa_guard_release, guard);
+
+    // Mark the object as initialized. The release store makes all writes made
+    // during construction visible to threads that subsequently acquire the guard.
+    store_guard_word(guard, 1u, std::memory_order_release);
 }
 
 EXPORT(void, __cxa_set_dso_handle_main, Ptr<void> dso) {
@@ -430,7 +479,7 @@ EXPORT(int, fileno) {
 EXPORT(int, fopen, const char *filename, const char *mode) {
     TRACY_FUNC(fopen, filename, mode);
     LOG_WARN_IF(mode[0] != 'r', "fopen({}, {})", filename, *mode);
-    return open_file(emuenv.io, filename, SCE_O_RDONLY, emuenv.vita_fs_path, export_name);
+    return open_file(emuenv.io, filename, SCE_O_RDONLY, 0, emuenv.vita_fs_path, export_name);
 }
 
 EXPORT(int, fopen_s) {
@@ -475,7 +524,7 @@ EXPORT(int, fread) {
 
 EXPORT(void, free, Address mem) {
     TRACY_FUNC(free, mem);
-    free(emuenv.mem, mem);
+    deallocate(emuenv.mem, mem);
 }
 
 EXPORT(int, freopen) {
@@ -841,7 +890,7 @@ EXPORT(int, mbtowc) {
 
 EXPORT(Ptr<void>, memalign, uint32_t alignment, uint32_t size) {
     TRACY_FUNC(memalign, alignment, size);
-    Address address = alloc_aligned(emuenv.mem, size, "memalign", alignment);
+    Address address = alloc(emuenv.mem, size, "memalign", alignment);
 
     return Ptr<void>(address);
 }
@@ -851,9 +900,9 @@ EXPORT(int, memchr) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, memcmp) {
-    TRACY_FUNC(memcmp);
-    return UNIMPLEMENTED();
+EXPORT(int, memcmp, const void *a, const void *b, unsigned int size) {
+    TRACY_FUNC(memcmp, a, b, size);
+    return memcmp(a, b, size);
 }
 
 EXPORT(void, memcpy, void *destination, const void *source, uint32_t num) {
@@ -966,7 +1015,7 @@ EXPORT(int, printf, const char *format, module::vargs args) {
     // TODO: add args to tracy func
     std::vector<char> buffer(1024);
 
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
     if (!thread) {
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
@@ -1127,7 +1176,7 @@ EXPORT(int, snprintf, char *s, size_t n, const char *format, module::vargs args)
     // TODO: add args to tracy func
     TRACY_FUNC(snprintf, s, n, format);
 
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
     return utils::snprintf(s, n, format, *(thread->cpu), emuenv.mem, args);
 }
 
@@ -1141,9 +1190,22 @@ EXPORT(int, snwprintf_s) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sprintf) {
-    TRACY_FUNC(sprintf);
-    return UNIMPLEMENTED();
+EXPORT(int, sprintf, char *s, const char *format, module::vargs args) {
+    TRACY_FUNC(sprintf, s, format);
+    // TODO: add args to tracy func
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+
+    if (!thread) {
+        return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
+    }
+
+    const int result = utils::sprintf(s, format, *(thread->cpu), emuenv.mem, args);
+
+    if (result < 0) {
+        return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
+    }
+
+    return result;
 }
 
 EXPORT(int, sprintf_s) {
@@ -1151,9 +1213,9 @@ EXPORT(int, sprintf_s) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, srand) {
-    TRACY_FUNC(srand);
-    return UNIMPLEMENTED();
+EXPORT(void, srand, unsigned int seed) {
+    TRACY_FUNC(srand, seed);
+    std::srand(seed);
 }
 
 EXPORT(int, sscanf) {
@@ -1310,9 +1372,9 @@ EXPORT(int, strspn) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, strstr) {
-    TRACY_FUNC(strstr);
-    return UNIMPLEMENTED();
+EXPORT(Ptr<char>, strstr, Ptr<const char> s1, const char *s2) {
+    TRACY_FUNC(strstr, s1, s2);
+    return CALL_EXPORT(sceClibStrstr, s1, s2);
 }
 
 EXPORT(int, strtod) {
@@ -1400,9 +1462,9 @@ EXPORT(int, swscanf_s) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, time) {
-    TRACY_FUNC(time);
-    return UNIMPLEMENTED();
+EXPORT(VitaTime, time, VitaTime *t) {
+    TRACY_FUNC(time, t);
+    return CALL_EXPORT(sceKernelLibcTime, t);
 }
 
 EXPORT(int, tolower) {

@@ -22,6 +22,7 @@
 #include <util/types.h>
 
 #include <algorithm>
+#include <bit>
 #include <memory>
 #include <string>
 
@@ -38,28 +39,43 @@ CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, M
 }
 
 void CPUState::set_pc(uint32_t val) {
-    if (val & 1) {
-        set_cpsr(get_cpsr() | 0x20);
-        val = val & 0xFFFFFFFE;
+    if (val & arm::THUMB_BIT) {
+        set_cpsr(get_cpsr() | arm::CPSR_T);
+        val &= ~arm::THUMB_BIT;
     } else {
-        set_cpsr(get_cpsr() & 0xFFFFFFDF);
-        val = val & 0xFFFFFFFC;
+        set_cpsr(get_cpsr() & ~arm::CPSR_T);
+        val &= ~(arm::ARM_INSTRUCTION_SIZE - 1);
     }
-    set_reg(15, val);
+    set_reg(arm::REG_PC, val);
 }
 
-void CPUState::place_call(Address fn, std::initializer_list<uint32_t> args) {
+std::optional<Address> CPUState::take_abort() {
+    if (!abort_pending.exchange(false))
+        return std::nullopt;
+    return abort_fault_addr.load();
+}
+
+void CPUContext::place_call(MemState &mem, Address fn, Address return_pc, std::initializer_list<uint32_t> args) {
     set_pc(fn);
     set_lr(return_pc);
-    Address sp = get_sp();
-    for (size_t i = 0; i < std::min<size_t>(args.size(), 4); i++)
-        set_reg(i, args.begin()[i]);
-    if (args.size() > 4) {
-        // TODO align to 16 bytes
-        sp -= 4 * (args.size() - 4);
-        std::ranges::copy(args.begin() + 4, args.end(), Ptr<uint32_t>(sp).get(mem));
+    for (size_t i = 0; i < std::min<size_t>(args.size(), arm::AAPCS_ARG_REG_COUNT); i++)
+        cpu_registers[i] = args.begin()[i];
+    if (args.size() > arm::AAPCS_ARG_REG_COUNT) {
+        constexpr size_t stack_alignment = 16;
+        const size_t stack_args_size = sizeof(uint32_t) * (args.size() - arm::AAPCS_ARG_REG_COUNT);
+        const size_t stack_size = (stack_args_size + stack_alignment - 1) & ~(stack_alignment - 1);
+        set_sp(get_sp() - static_cast<uint32_t>(stack_size));
+        std::ranges::copy(args.begin() + arm::AAPCS_ARG_REG_COUNT, args.end(), Ptr<uint32_t>(get_sp()).get(mem));
     }
-    set_sp(sp);
+}
+
+void CPUState::write_call_result(const CallResult &result) {
+    if (result.in_s0) {
+        set_float_reg(0, std::bit_cast<float>(result.regs[0]));
+        return;
+    }
+    for (uint8_t i = 0; i < result.count; i++)
+        set_reg(i, result.regs[i]);
 }
 
 uint32_t CPUState::stack_alloc(size_t size) {

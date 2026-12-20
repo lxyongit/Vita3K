@@ -40,6 +40,7 @@
 #include <gui-qt/physical_key_qt.h>
 #include <gui-qt/pkg_install_dialog.h>
 #include <gui-qt/qt_utils.h>
+#include <gui-qt/save_data_manager_dialog.h>
 #include <gui-qt/settings_dialog.h>
 #include <gui-qt/settings_dialog_tooltips.h>
 #include <gui-qt/theme_manager.h>
@@ -441,6 +442,9 @@ void MainWindow::initialize() {
 
     connect(m_ui->cheats_action, &QAction::triggered, this, [this] { open_cheats_for({}, {}); });
 
+    connect(m_ui->save_data_manager_action, &QAction::triggered,
+        this, &MainWindow::open_save_data_manager);
+
     connect(m_ui->vita_themes_action, &QAction::triggered,
         this, &MainWindow::open_vita_themes);
 
@@ -488,6 +492,8 @@ void MainWindow::initialize() {
         this, &MainWindow::on_toolbar_start);
     connect(m_ui->stop_action, &QAction::triggered,
         this, &MainWindow::on_stop_triggered);
+    connect(m_ui->restart_action, &QAction::triggered,
+        this, &MainWindow::restart_running_app);
 
     connect(m_ui->show_apps_list_action, &QAction::triggered, this, [this](bool checked) {
         m_apps_list_widget->setVisible(checked);
@@ -521,6 +527,24 @@ void MainWindow::initialize() {
         m_update_available = available;
         update_update_available_button();
     });
+    m_update_manager->set_skipped_build(emuenv.cfg.skipped_update_build);
+    m_update_manager->set_static_assets_path(emuenv.static_assets_path);
+    connect(m_update_manager, &UpdateManager::skip_build_requested, this, [this](const std::uint32_t build_number) {
+        // With --keep-config the skip only lasts for this session, and other code that saves emuenv.cfg must not persist it
+        if (!emuenv.cfg.overwrite_config)
+            return;
+
+        emuenv.cfg.skipped_update_build = build_number;
+        config::serialize_config(emuenv.cfg, emuenv.cfg.config_path);
+    });
+
+    // Only the options that pick the configuration carry over, the others start one-shot jobs
+    QStringList restart_arguments;
+    if (!emuenv.cfg.config_path.empty() && emuenv.cfg.config_path != emuenv.config_path)
+        restart_arguments << QStringLiteral("--config-location") << gui::utils::to_qt_path(emuenv.cfg.config_path);
+    if (!emuenv.cfg.overwrite_config)
+        restart_arguments << QStringLiteral("--keep-config");
+    m_update_manager->set_restart_arguments(restart_arguments);
     update_update_available_button();
 
     setMinimumSize(350, minimumSizeHint().height());
@@ -804,6 +828,8 @@ void MainWindow::open_settings(int tab_index) {
         connect(m_settings_dialog, &SettingsDialog::storage_path_changed, this, [this] {
             if (m_apps_list_widget)
                 m_apps_list_widget->refresh(true);
+            if (m_save_data_dialog)
+                m_save_data_dialog->reload();
             apply_stylesheet();
         });
         connect(m_settings_dialog, &SettingsDialog::ui_language_request, this, &MainWindow::apply_ui_language);
@@ -932,7 +958,9 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
     if (m_controls_dialog)
         m_controls_dialog->sync_controller_state();
 
-    const bool update_last_time_used = launch_request.reason != AppLaunchReason::LoadExec && !m_live_area_widget;
+    // The live area of this app already counted the launch, one of another app has not
+    const bool live_area_of_app = m_live_area_widget && m_live_area_title_id == launch_request.app_path;
+    const bool update_last_time_used = launch_request.reason != AppLaunchReason::LoadExec && !live_area_of_app;
     if (!m_app_session.begin_launch(launch_request, update_last_time_used)) {
         QMessageBox::critical(this, tr("Error"),
             tr("Could not find app '%1' in apps list.").arg(QString::fromStdString(launch_request.app_path)));
@@ -945,6 +973,9 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
     if (m_game_container) {
         launch_fullscreen = m_game_container->visibility() == QWindow::FullScreen;
     }
+
+    if (m_apps_list_widget)
+        m_apps_list_widget->set_size_scan_paused(true);
 
     m_game_window = new GameWindow(emuenv, m_gui_settings, emuenv.backend_renderer, screen());
     m_game_window->setTitle(tr("%1 (%2) | Loading...")
@@ -989,6 +1020,8 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
             m_game_window = nullptr;
         }
         m_game_container = nullptr;
+        if (m_apps_list_widget)
+            m_apps_list_widget->set_size_scan_paused(false);
     };
 
     if (emuenv.backend_renderer == renderer::Backend::OpenGL) {
@@ -1006,6 +1039,7 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
         abort_boot(tr("Failed to initialise the renderer."));
         return {};
     }
+    emuenv.renderer->set_fullscreen(m_game_window->visibility() == QWindow::FullScreen);
 
     m_game_window->setTitle(tr("%1 (%2) | Initializing...")
             .arg(QString::fromStdString(emuenv.current_app_title),
@@ -1089,6 +1123,9 @@ void MainWindow::on_game_closed() {
 
     m_game_window = nullptr;
     m_game_container = nullptr;
+
+    if (m_apps_list_widget)
+        m_apps_list_widget->set_size_scan_paused(false);
 
     if (closed_window)
         delete closed_window;
@@ -1237,9 +1274,11 @@ void MainWindow::show_live_area(const std::string &title_id) {
 }
 
 void MainWindow::on_live_area_play() {
+    // The launch compares the app with the live area's, so the title id stays until the live area is gone
     const auto title_id = m_live_area_title_id;
-    m_live_area_title_id.clear();
     boot_game(title_id);
+    if (!m_live_area_widget)
+        m_live_area_title_id.clear();
 }
 
 void MainWindow::on_live_area_closed() {
@@ -1393,6 +1432,7 @@ void MainWindow::refresh_emulation_actions() {
 
     m_ui->stop_action->setEnabled(running);
     m_ui->stop_action->setIcon(m_icon_stop);
+    m_ui->restart_action->setEnabled(running);
     m_ui->toolbar_stop->setEnabled(running);
 
     if (running) {
@@ -1445,6 +1485,14 @@ void MainWindow::refresh_cheats_dialog() {
         m_cheats_dialog->reload();
 }
 
+void MainWindow::open_save_data_manager() {
+    if (!m_save_data_dialog) {
+        m_save_data_dialog = new SaveDataManagerDialog(emuenv, m_gui_settings, [this] { return m_game_window != nullptr; });
+        register_auxiliary_window(m_save_data_dialog);
+    }
+    present_tool_window(m_save_data_dialog);
+}
+
 void MainWindow::open_vita_themes() {
     if (!m_vita_themes_dialog) {
         m_vita_themes_dialog = new VitaThemesDialog(m_gui_settings, *m_theme_manager, this);
@@ -1467,6 +1515,8 @@ void MainWindow::open_user_management() {
             this, [this] {
                 if (m_trophy_dialog)
                     m_trophy_dialog->reload();
+                if (m_save_data_dialog)
+                    m_save_data_dialog->reload();
             });
     }
     present_tool_window(m_user_mgmt_dialog);
@@ -1504,6 +1554,10 @@ void MainWindow::setup_toolbar() {
             if (!fs::exists(textures_path))
                 fs::create_directories(textures_path);
             gui::utils::open_dir(textures_path);
+        });
+
+        menu.addAction(tr("Open Log(s) Path"), this, [this] {
+            gui::utils::open_dir(emuenv.log_path);
         });
 
         const auto elfdumps_path = emuenv.log_path / "elfdumps"; // TODO: change elfdumps path to not be log, its ugly
@@ -1724,6 +1778,7 @@ void MainWindow::repaint_toolbar_icons() {
 
     m_ui->toolbar_open->setIcon(icon(QStringLiteral(":/icons/open.png")));
     m_ui->toolbar_refresh->setIcon(icon(QStringLiteral(":/icons/refresh.png")));
+    m_ui->restart_action->setIcon(icon(QStringLiteral(":/icons/refresh.png")));
     m_ui->toolbar_fullscreen->setIcon(m_fullscreen ? m_icon_fullscreen_off : m_icon_fullscreen_on);
     m_ui->toolbar_stop->setIcon(m_icon_stop);
     m_ui->toolbar_config->setIcon(icon(QStringLiteral(":/icons/configure.png")));
@@ -1912,13 +1967,9 @@ void MainWindow::setup_status_bar() {
     });
     sb->addWidget(m_accuracy_button);
 
-    auto get_filter_names = [this]() -> QStringList {
-        if (emuenv.cfg.current_config.backend_renderer == "Vulkan")
-            return { QStringLiteral("Nearest"), QStringLiteral("Bilinear"),
-                QStringLiteral("Bicubic"), QStringLiteral("FXAA"), QStringLiteral("FSR") };
-        else
-            return { QStringLiteral("Nearest"), QStringLiteral("Bilinear"),
-                QStringLiteral("Bicubic"), QStringLiteral("FXAA") };
+    auto get_filter_names = []() -> QStringList {
+        return { QStringLiteral("Nearest"), QStringLiteral("Bilinear"),
+            QStringLiteral("Bicubic"), QStringLiteral("FXAA"), QStringLiteral("SMAA"), QStringLiteral("FSR") };
     };
 
     auto apply_screen_filter = [this](const std::string &filter) {
@@ -2078,8 +2129,6 @@ void MainWindow::update_renderer_button() {
 
 void MainWindow::update_accuracy_button() {
     const bool high = emuenv.cfg.current_config.high_accuracy;
-    const bool is_vulkan = emuenv.cfg.current_config.backend_renderer == "Vulkan";
-    m_accuracy_button->setVisible(is_vulkan);
     if (high) {
         m_accuracy_button->setText(tr("HIGH"));
         update_status_button_accent(m_accuracy_button, QStringLiteral("high"));
@@ -2091,11 +2140,8 @@ void MainWindow::update_accuracy_button() {
 
 void MainWindow::update_screen_filter_button() {
     auto &cc = emuenv.cfg.current_config;
-    const QStringList valid = (cc.backend_renderer == "Vulkan")
-        ? QStringList{ QStringLiteral("Nearest"), QStringLiteral("Bilinear"),
-              QStringLiteral("Bicubic"), QStringLiteral("FXAA"), QStringLiteral("FSR") }
-        : QStringList{ QStringLiteral("Nearest"), QStringLiteral("Bilinear"),
-              QStringLiteral("Bicubic"), QStringLiteral("FXAA") };
+    const QStringList valid{ QStringLiteral("Nearest"), QStringLiteral("Bilinear"),
+        QStringLiteral("Bicubic"), QStringLiteral("FXAA"), QStringLiteral("SMAA"), QStringLiteral("FSR") };
 
     const QString current = QString::fromStdString(cc.screen_filter);
     if (!valid.contains(current)) {

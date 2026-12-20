@@ -393,6 +393,19 @@ TEST_F(CheatTest, pointer_write_follows_one_level) {
     EXPECT_EQ(read32(0x60), 0xCAFEBABEu);
 }
 
+TEST_F(CheatTest, pointer_write_through_a_null_pointer_is_skipped) {
+    // The pointer at offset 0 is still null, so the code would write to the null page at 0x20.
+    run(fmt::format("_V1 Null pointer write\n"
+                    "$3201 {:08X} 00000020\n"
+                    "$3300 00000000 CAFEBABE\n"
+                    "$0200 {:08X} 0000000B\n",
+        at(0), at(4)));
+
+    // The null pages are never mapped, so a store there would have ended the test. The code after it
+    // still runs.
+    EXPECT_EQ(read32(4), 0xBu);
+}
+
 TEST_F(CheatTest, pointer_write_follows_two_levels_of_plain_continuation_lines) {
     // Layout the published databases use: follow-up lines leave their control word at `$0000`.
     write32(0, at(0x40));
@@ -808,6 +821,11 @@ TEST_F(CheatTest, search_narrows_down_to_the_value_that_changed) {
     EXPECT_EQ(cheat::read_search_value(mem, at(0x20), cheat::SearchType::u32), 99u);
 }
 
+TEST_F(CheatTest, search_values_refuse_the_null_page) {
+    EXPECT_FALSE(cheat::read_search_value(mem, 0x10, cheat::SearchType::u32));
+    EXPECT_FALSE(cheat::write_search_value(mem, 0x10, cheat::SearchType::u32, 1));
+}
+
 TEST_F(CheatTest, search_values_parse_as_the_picked_type) {
     EXPECT_EQ(cheat::parse_search_value("-1", cheat::SearchType::s16), 0xFFFFu);
     EXPECT_EQ(cheat::parse_search_value("0xFF", cheat::SearchType::u8), 0xFFu);
@@ -823,4 +841,27 @@ TEST_F(CheatTest, float_search_tolerates_rounding) {
     cheat::MemorySearch search;
     search.new_search(mem, cheat::SearchType::f32, *cheat::parse_search_value("3.14159", cheat::SearchType::f32));
     EXPECT_NE(std::ranges::find(search.results(), at(0x30)), search.results().end());
+}
+
+TEST(MemorySearchTest, search_finds_nothing_with_no_memory) {
+    MemState no_memory;
+    cheat::MemorySearch search;
+    search.new_search(no_memory, cheat::SearchType::u32, 0);
+    EXPECT_TRUE(search.results().empty());
+    uint32_t value = 0;
+    EXPECT_FALSE(read_guest(no_memory, &value, 0x81000000, sizeof(value)));
+    EXPECT_FALSE(write_guest(no_memory, 0x81000000, &value, sizeof(value)));
+}
+
+TEST_F(CheatTest, search_skips_the_pages_unmapped_from_the_guest) {
+    const Address block = alloc(mem, scratch_size, "unmapped");
+    ASSERT_NE(block, 0u);
+    *Ptr<uint32_t>(block).get(mem) = 0x13572468;
+    unmap_from_guest(mem, block, scratch_size);
+    write32(0x10, 0x13572468);
+
+    cheat::MemorySearch search;
+    search.new_search(mem, cheat::SearchType::u32, 0x13572468);
+    ASSERT_EQ(search.results().size(), 1u);
+    EXPECT_EQ(search.results()[0], at(0x10));
 }

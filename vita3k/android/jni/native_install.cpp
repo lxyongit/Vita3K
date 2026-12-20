@@ -147,6 +147,10 @@ Java_org_vita3k_emulator_NativeLib_installArchive(JNIEnv *env, jclass, jstring p
 
     const auto reinstall_fn = [force_reinstall](const std::string &, const std::string &) -> bool { return static_cast<bool>(force_reinstall); };
     const auto result = install_archive(*emuenv, fs::path(path), progress_fn, reinstall_fn);
+    // Rescan on failure too, since a failed reinstall may have removed the installed app.
+    if (!result.empty())
+        app::scan_apps(*emuenv);
+
     const bool has_base_content = std::any_of(result.begin(), result.end(), is_base_archive_content);
     const bool has_success = std::any_of(result.begin(), result.end(), [](const ContentInfo &info) {
         return info.state;
@@ -158,7 +162,6 @@ Java_org_vita3k_emulator_NativeLib_installArchive(JNIEnv *env, jclass, jstring p
 
     if (success) {
         LOG_INFO("Archive installed successfully: {}", path);
-        app::scan_apps(*emuenv);
     } else {
         std::string failure_reason = "Archive installation failed.";
         const auto summary = archive_failure_summary(result);

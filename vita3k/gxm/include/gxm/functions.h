@@ -27,6 +27,12 @@ struct EmuEnvState;
 struct GxmState;
 
 namespace gxm {
+// Depth/stencil.
+inline bool is_float_depth_format(SceGxmDepthStencilFormat format) {
+    return format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32 || format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8
+        || format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M || format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8;
+}
+
 // Color.
 SceGxmColorBaseFormat get_base_format(SceGxmColorFormat src);
 size_t bits_per_pixel(SceGxmColorBaseFormat base_format);
@@ -45,6 +51,7 @@ uint32_t bits_per_pixel(SceGxmTextureBaseFormat base_format);
 uint32_t texture_size_first_mip(const SceGxmTexture &texture);
 bool is_bcn_format(SceGxmTextureBaseFormat base_format);
 bool is_pvrt_format(SceGxmTextureBaseFormat base_format);
+bool is_etc_format(SceGxmTextureBaseFormat base_format);
 bool is_block_compressed_format(SceGxmTextureBaseFormat base_format);
 bool is_paletted_format(SceGxmTextureBaseFormat base_format);
 bool is_yuv_format(SceGxmTextureBaseFormat base_format);
@@ -58,6 +65,7 @@ uint32_t get_bits_per_pixel(SceGxmTransferFormat Format);
 void destroy_all_contexts(EmuEnvState &emuenv, bool force_backend_destroy);
 void destroy_all_render_targets(EmuEnvState &emuenv, bool force_backend_destroy);
 void shutdown(EmuEnvState &emuenv);
+void init_compat_mask(EmuEnvState &emuenv, SceUID thread_id);
 void invalidate_sync_objects(GxmState &gxm);
 } // namespace gxm
 

@@ -30,8 +30,6 @@
 #include <util/log.h>
 #include <util/string_utils.h>
 
-#include <SDL3/SDL_timer.h>
-
 #include <mutex>
 #include <span>
 
@@ -48,7 +46,7 @@ void complete_trophy_setup_dialog(DialogState &dialog) {
     if (dialog.type != TROPHY_SETUP_DIALOG || dialog.status != SCE_COMMON_DIALOG_STATUS_RUNNING)
         return;
 
-    if (SDL_GetTicks() < dialog.trophy.tick)
+    if (std::chrono::steady_clock::now() < dialog.trophy.done)
         return;
 
     dialog.status = SCE_COMMON_DIALOG_STATUS_FINISHED;
@@ -270,7 +268,7 @@ EXPORT(int, sceImeDialogTerm) {
         emuenv.ime.str.clear();
         emuenv.ime.caretIndex = 0;
         emuenv.ime.edit_text = {};
-        emuenv.ime.event_id = SCE_IME_EVENT_OPEN;
+        emuenv.ime.events.clear();
     }
 
 #ifdef __ANDROID__
@@ -779,7 +777,8 @@ EXPORT(int, sceNpTrophySetupDialogInit, const Ptr<SceNpTrophySetupDialogParam> p
 
     emuenv.common_dialog.status = SCE_COMMON_DIALOG_STATUS_RUNNING;
     emuenv.common_dialog.type = TROPHY_SETUP_DIALOG;
-    emuenv.common_dialog.trophy.tick = SDL_GetTicks() + ((param.get(emuenv.mem)->options & 0x01) ? 3000 : 0);
+    const auto delay = std::chrono::milliseconds((param.get(emuenv.mem)->options & 0x01) ? 3000 : 0);
+    emuenv.common_dialog.trophy.done = std::chrono::steady_clock::now() + delay;
     return 0;
 }
 
@@ -947,8 +946,9 @@ static void check_save_file(const uint32_t index, EmuEnvState &emuenv, const cha
     auto &icon_buf_tmp = emuenv.common_dialog.savedata.icon_buffer[index];
     icon_buf_tmp.clear();
 
-    SceUID fd = open_file(emuenv.io, construct_slotparam_path(emuenv.common_dialog.savedata.slot_id[index]).c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, export_name);
-    if (fd < 0) {
+    SceAppUtilSaveDataSlotParam slot_param{};
+    const bool slot_exists = sdslot_read_slot_param(emuenv, emuenv.common_dialog.savedata.slot_id[index], &slot_param, export_name);
+    if (!slot_exists) {
         auto empty_param = emuenv.common_dialog.savedata.list_empty_param[index];
         if (empty_param) {
             emuenv.common_dialog.savedata.title[index] = empty_param->title ? empty_param->title.get(emuenv.mem) : lang::get(lang::str::new_saved_data);
@@ -965,9 +965,6 @@ static void check_save_file(const uint32_t index, EmuEnvState &emuenv, const cha
         }
     } else {
         vfs::FileBuffer thumbnail_buffer;
-        SceAppUtilSaveDataSlotParam slot_param{};
-        read_file(&slot_param, emuenv.io, fd, sizeof(SceAppUtilSaveDataSlotParam), export_name);
-        close_file(emuenv.io, fd, export_name);
         emuenv.common_dialog.savedata.slot_info[index].isExist = 1;
         emuenv.common_dialog.savedata.title[index] = slot_param.title;
         emuenv.common_dialog.savedata.subtitle[index] = slot_param.subTitle;

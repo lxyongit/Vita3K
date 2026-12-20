@@ -120,6 +120,15 @@ typedef union SceNetCtlInfo {
     unsigned int http_proxy_port;
 } SceNetCtlInfo;
 
+enum SceNetCtlNatInfoValues {
+    SCE_NET_CTL_NATINFO_STUN_UNCHECKED = 0,
+    SCE_NET_CTL_NATINFO_STUN_FAILED = 1,
+    SCE_NET_CTL_NATINFO_STUN_OK = 2,
+    SCE_NET_CTL_NATINFO_NAT_TYPE_1 = 1,
+    SCE_NET_CTL_NATINFO_NAT_TYPE_2 = 2,
+    SCE_NET_CTL_NATINFO_NAT_TYPE_3 = 3,
+};
+
 struct SceNetCtlNatInfo {
     SceSize size;
     int stun_status;
@@ -144,9 +153,9 @@ static void adhoc_thread(EmuEnvState &emuenv, int thread_id) {
     const auto handle_error_and_disconnect = [&](int recv_id, int send_id = 0) {
         // Close the sockets if they are valid
         if (recv_id > 0)
-            CALL_EXPORT(sceNetSocketClose, recv_id);
+            close_net_socket(emuenv, recv_id);
         if (send_id > 0)
-            CALL_EXPORT(sceNetSocketClose, send_id);
+            close_net_socket(emuenv, send_id);
 
         {
             // Set the adhoc state and event to disconnected and notify the condition variable
@@ -312,9 +321,9 @@ static void adhoc_thread(EmuEnvState &emuenv, int thread_id) {
         // Interval for sending our peer info to the network set to 1 second, expressed in microseconds
         constexpr uint64_t SEND_INTERVAL_USEC = 1'000'000;
 
-        uint64_t lastSendTicks = rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick - SEND_INTERVAL_USEC;
+        uint64_t lastSendTicks = emuenv.kernel.process_time() - SEND_INTERVAL_USEC;
         while (emuenv.netctl.adhocCondVarReady.load()) {
-            const uint64_t currentTicks = rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick;
+            const uint64_t currentTicks = emuenv.kernel.process_time();
             std::erase_if(emuenv.netctl.adhocPeers, [&](const SceNetCtlAdhocPeerInfo &peer) {
                 return currentTicks - peer.lastRecv > TIMEOUT_USEC;
             });
@@ -350,8 +359,8 @@ static void adhoc_thread(EmuEnvState &emuenv, int thread_id) {
         }
 
         // Close the sockets when the loop ends
-        CALL_EXPORT(sceNetSocketClose, recv_id);
-        CALL_EXPORT(sceNetSocketClose, send_id);
+        close_net_socket(emuenv, recv_id);
+        close_net_socket(emuenv, send_id);
 
         {
             // Notify the event and update the adhoc state
@@ -489,13 +498,15 @@ EXPORT(int, sceNetCtlCheckCallback) {
         return RET_ERROR(SCE_NET_CTL_ERROR_NOT_INITIALIZED);
     }
 
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
-    // TODO: Check if the network is connected
+    // Host networking includes loopback for local servers, even without Internet.
+    // Match the simulated IP-obtained state returned by sceNetCtlInetGetState;
+    // this event does not guarantee Internet access or server reachability.
     if (emuenv.net.state != 1) {
         for (auto &callback : emuenv.netctl.callbacks) {
             if (callback.pc != 0) {
-                thread->run_callback(callback.pc, { SCE_NET_CTL_EVENT_TYPE_DISCONNECTED, callback.arg });
+                thread->call_guest(callback.pc, { SCE_NET_CTL_EVENT_TYPE_IPOBTAINED, callback.arg });
             }
         }
         emuenv.net.state = 1;
@@ -505,7 +516,7 @@ EXPORT(int, sceNetCtlCheckCallback) {
     if ((emuenv.netctl.adhocEvent != SCE_NET_CTL_EVENT_TYPE_NONE) && (emuenv.netctl.adhocEvent != emuenv.netctl.lastNotifiedAdhocEvent)) {
         for (auto &callback : emuenv.netctl.adhocCallbacks) {
             if (callback.pc != 0)
-                thread->run_callback(callback.pc, { emuenv.netctl.adhocEvent, callback.arg });
+                thread->call_guest(callback.pc, { emuenv.netctl.adhocEvent, callback.arg });
         }
 
         // Update the last notified adhoc event
@@ -542,7 +553,16 @@ EXPORT(int, sceNetCtlGetNatInfo, SceNetCtlNatInfo *natinfo) {
         return RET_ERROR(SCE_NET_CTL_ERROR_INVALID_ADDR);
     }
 
-    return UNIMPLEMENTED();
+    // Temporary workaround: no STUN check is done, so this result is assumed, not measured. A finished
+    // check with NAT type 2 (the common case behind a home router) is reported because games wait for
+    // the check before going online (LittleBigPlanet PS Vita waits 30 seconds when no result arrives).
+    // mapped_addr stays empty since no mapping was discovered; P2P code must not rely on it. A real
+    // check could use the address an RPCN server sees for the emulator's UDP traffic.
+    STUBBED("No STUN check, reports NAT type 2");
+    natinfo->stun_status = SCE_NET_CTL_NATINFO_STUN_OK;
+    natinfo->nat_type = SCE_NET_CTL_NATINFO_NAT_TYPE_2;
+    natinfo->mapped_addr = {};
+    return 0;
 }
 
 EXPORT(int, sceNetCtlGetPhoneMaxDownloadableSize, SceInt64 *maxDownloadableSize) {

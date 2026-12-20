@@ -25,8 +25,12 @@ def hasLocalSigning = signingStorePathLocal && signingStorePasswordLocal && sign
 
 android {
 	namespace = "org.vita3k.emulator"
-	compileSdk = 35
-	ndkVersion = "29.0.14206865"
+	compileSdk {
+		version = release(37) {
+			minorApiLevel = 2
+		}
+	}
+	ndkVersion = "30.0.16248370"
 	buildFeatures {
 		buildConfig = true
 		compose = true
@@ -35,7 +39,7 @@ android {
 	defaultConfig {
 		applicationId = "com.gzhuaiyun.vita3k"
 		minSdk = 28
-		targetSdk = 35
+		targetSdk = 37
 		versionCode = 21
 		versionName = "0.2.1.1"
 

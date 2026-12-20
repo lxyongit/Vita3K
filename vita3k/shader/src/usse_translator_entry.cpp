@@ -940,9 +940,12 @@ void USSERecompiler::compile_code_node(const usse::USSECodeNode &code) {
 
         // Recompile the instruction, to the current block
         auto decoder = usse::DecodeUSSE<usse::USSETranslatorVisitor>(cur_instr);
-        if (decoder.has_value())
+        if (decoder.has_value()) {
+            const uint32_t disasm_count_before = usse::disasm::disasm_count;
             decoder->call(visitor, cur_instr);
-        else
+            if (usse::disasm::disasm_count == disasm_count_before)
+                LOG_DISASM("{:016x}: error: no disassembly for {}", cur_instr, decoder->GetName());
+        } else
             LOG_DISASM("{:016x}: error: instruction unmatched", cur_instr);
     }
 
@@ -1091,6 +1094,8 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
     // Decode and recompile
     // TODO: Reuse this
     usse::USSERecompiler recomp(b, program, features, parameters, utils, end_hook_func, queries, render_info_id);
+    // Native depth writes reuse this output and override its initialized value.
+    recomp.visitor.frag_depth_id = parameters.default_frag_depth_id;
 
     for (uint32_t phase = 0; phase < static_cast<uint32_t>(ShaderPhase::Max); ++phase) {
         const auto cur_phase_code = shader_code[phase];
@@ -1106,6 +1111,8 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
             b.createFunctionCall(recomp.compile_program_function(), {});
         }
     }
+
+    recomp.visitor.finalize_surface_filters();
 
     // We reach the end
     // Call end hook. If it's discard, this is not even called, so no worry

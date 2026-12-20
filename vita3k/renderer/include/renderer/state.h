@@ -82,7 +82,8 @@ enum struct Filter : int {
     BILINEAR = 1 << 1,
     BICUBIC = 1 << 2,
     FXAA = 1 << 3,
-    FSR = 1 << 4
+    SMAA = 1 << 4,
+    FSR = 1 << 5,
 };
 
 struct State {
@@ -104,6 +105,9 @@ struct State {
     bool fullscreen_hd_res_pixel_perfect;
     bool fullscreen = false;
 
+    // The rectangle a frame of the given aspect fills in a drawable of width by height
+    DisplayRect display_rect(float aspect, uint32_t width, uint32_t height) const;
+
     Context *context;
 
     GXPPtrMap gxp_ptr_map;
@@ -115,6 +119,11 @@ struct State {
     std::mutex notification_mutex;
 
     std::vector<ShadersHash> shaders_cache_hashs;
+    // features mask the generated shaders of each backend (indexed by Backend) in the cache were made with
+    std::array<uint32_t, 2> shaders_cache_features{ ~0u, ~0u };
+    // the generated shaders of this backend were made with other features and could not be removed:
+    // they are not read, and the manifest keeps their features so that they are removed next time
+    bool generated_shaders_stale = false;
     std::string shader_version;
 
     int last_scene_id = 0;
@@ -129,11 +138,25 @@ struct State {
     std::atomic<int> pending_vsync{ -1 };
 
     std::unique_ptr<std::thread> render_thread;
+    // Set by the render loop itself, so that other threads can tell whether they are on it without
+    // reading render_thread, which is assigned after the loop starts
+    std::atomic<std::thread::id> render_thread_id{};
     std::atomic<bool> render_abort{ false };
+    // work that needs the render thread's GL context, requested from other threads
+    std::mutex render_tasks_mutex;
+    std::vector<std::function<void()>> render_tasks;
+    // lets the batch loop hand over to the render loop, which runs the tasks
+    std::atomic<bool> render_tasks_pending{ false };
+
+    // Precompiling first loads the shaders (from the cache or translated again), then compiles them
+    enum class PrecompileStage {
+        Loading,
+        Compiling,
+    };
+    using PrecompileProgress = std::function<void(PrecompileStage stage, int done, int total)>;
 
     std::vector<ShadersHash> precompile_queue;
     bool precompile_requested = false;
-    std::atomic<bool> precompile_complete{ false };
     int precompile_progress = 0;
     int precompile_total = 0;
     std::string precompile_bg_path;
@@ -215,13 +238,36 @@ struct State {
     }
     virtual void set_turbo_mode(bool set) {}
 #endif
+
+    // Surface readbacks may complete after later commands; anything observing guest memory must complete them first
+    virtual bool has_pending_readbacks() const {
+        return false;
+    }
+    virtual void complete_readbacks(MemState &mem, bool wait) {}
+    virtual void complete_readbacks_overlapping(MemState &mem, Address begin, Address end) {}
+    // signals the notifications once the pending readbacks complete, returns false if none is pending
+    virtual bool defer_notifications(const SceGxmNotification &vertex_notification, const SceGxmNotification &fragment_notification) {
+        return false;
+    }
+
     virtual uint32_t get_gpu_version() {
         return 0;
     }
 
     virtual std::string_view get_gpu_name() = 0;
 
-    virtual void precompile_shader(const ShadersHash &hash) = 0;
+    virtual void precompile_shader(const ShadersHash &hash, const Config &cfg) = 0;
+    virtual void precompile_shaders(const std::vector<ShadersHash> &hashes, const Config &cfg, const PrecompileProgress &on_progress) {
+        const int total = static_cast<int>(hashes.size());
+        int done = 0;
+        for (const ShadersHash &hash : hashes) {
+            if (render_abort.load(std::memory_order_relaxed))
+                break;
+            precompile_shader(hash, cfg);
+            if (on_progress)
+                on_progress(PrecompileStage::Compiling, ++done, total);
+        }
+    }
     virtual void preclose_action() = 0;
 
     virtual ~State() = default;

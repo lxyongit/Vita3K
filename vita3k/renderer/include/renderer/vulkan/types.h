@@ -16,11 +16,15 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #pragma once
+#include <array>
+#include <deque>
 
 #include <renderer/texture_cache.h>
 #include <renderer/types.h>
 #include <shader/uniform_block.h>
 #include <vkutil/objects.h>
+
+#include <vulkan/vulkan.hpp>
 
 struct MemState;
 
@@ -79,7 +83,7 @@ struct VKTextureCache : public TextureCache {
     void upload_texture_impl(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height, uint32_t mip_index, const void *pixels, int face, uint32_t pixels_per_stride) override;
     void upload_done() override;
 
-    void configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear) override;
+    void configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear, bool has_mipmaps) override;
 
     void import_configure_impl(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height, bool is_srgb, uint16_t nb_components, uint16_t mipcount, bool swap_rb) override;
 
@@ -132,7 +136,10 @@ struct MappedMemory {
     std::variant<ExternalBuffer, vkutil::Buffer> buffer_impl;
     vk::Buffer buffer;
     uint32_t size;
-    uint64_t buffer_address;
+    vk::DeviceAddress buffer_address;
+    // Bytes from the start of the vk::Buffer to the start of the mapped guest memory.
+    // The page table method aligns the host memory to 4 KiB inside its buffer, so this is not always 0.
+    uint32_t buffer_offset = 0;
 };
 
 enum struct BufferType {
@@ -267,6 +274,39 @@ struct VKContext : public renderer::Context {
     shader::RenderFragUniformBlockExtended curr_frag_ublock;
 
     // scratch memory to contain the constructed render info uniform before copying it
+    // indices rebased on the draw's smallest index before being copied (draw, copy path)
+    std::vector<uint8_t> rebased_indices;
+
+    // RPCS3-style ring tracking: the heads of the rings at each submission, released once
+    // its fence has signaled so that the rings never overwrite data the GPU has not read yet
+    struct PendingSubmission {
+        vk::Fence fence;
+        std::array<uint64_t, 6> heads;
+    };
+    std::deque<PendingSubmission> pending_submissions;
+    // the info uniform blocks are reused while they do not change, but a block a submission uses must be
+    // allocated after the head the previous submission recorded, or its completion would release it
+    bool info_blocks_stale = true;
+    // releases the pending submissions whose fences are about to be reset
+    void release_completed_submissions(const std::vector<vk::Fence> &fences);
+    std::array<vkutil::RingBuffer *, 6> rings() {
+        return { &vertex_stream_ring_buffer, &index_stream_ring_buffer, &vertex_uniform_stream_ring_buffer,
+            &fragment_uniform_stream_ring_buffer, &vertex_info_uniform_buffer, &fragment_info_uniform_buffer };
+    }
+    std::array<uint64_t, 6> ring_heads() {
+        std::array<uint64_t, 6> heads;
+        const auto all = rings();
+        for (size_t i = 0; i < all.size(); i++)
+            heads[i] = all[i]->get_head();
+        return heads;
+    }
+    void release_rings(const std::array<uint64_t, 6> &heads) {
+        const auto all = rings();
+        for (size_t i = 0; i < all.size(); i++)
+            all[i]->release_until(heads[i]);
+    }
+    // waits for the oldest pending submission and releases its ring data; false if none is pending
+    bool wait_oldest_submission();
     uint8_t shader_info_temp[std::max(shader::RenderVertUniformBlockExtended::get_max_size(), shader::RenderFragUniformBlockExtended::get_max_size())];
 
     // used to implement the Visibility Buffer
@@ -309,12 +349,16 @@ struct VKContext : public renderer::Context {
     vk::Pipeline current_pipeline;
 
     vk::Framebuffer current_framebuffer;
+    vk::Extent2D current_framebuffer_extent;
     vk::Framebuffer current_shader_interlock_framebuffer = nullptr;
     // we need the format or image for some cases
     vkutil::Image *current_color_base_image;
     vk::Format current_color_format;
     vk::ImageView current_color_view;
     vk::ImageView current_ds_view;
+    // surfaces of the current scene (null when it has none), kept to retrieve the framebuffers again
+    SceGxmColorSurface *scene_color_surface = nullptr;
+    SceGxmDepthStencilSurface *scene_ds_surface = nullptr;
 
     bool is_recording = false;
     bool in_renderpass = false;
@@ -352,6 +396,11 @@ struct VKContext : public renderer::Context {
     void begin_visibility_query();
     void end_visibility_query();
     void resolve_visibility_queries();
+    // the color surface of the scene became a storage image, use it from now on
+    // clear the mask of the scene, outside of a render pass
+    void clear_mask();
+    void refresh_scene_framebuffers();
+    void write_rendertarget_descriptors();
     void stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit = true);
 
     // check (when the render target has macroblock set) if we are drawing to another block
@@ -360,6 +409,7 @@ struct VKContext : public renderer::Context {
 
 struct VKRenderTarget : public renderer::RenderTarget {
     vk::Device device;
+    VKState &state;
     uint16_t width;
     uint16_t height;
     vkutil::Image color;
@@ -367,6 +417,9 @@ struct VKRenderTarget : public renderer::RenderTarget {
     vkutil::Image mask;
     vk::Framebuffer mask_framebuffer;
     bool mask_may_reject = true;
+    // the mask is cleared with this value before it is first used by the scene
+    bool mask_clear_pending = false;
+    float mask_initial_value = 1.0f;
 
     uint64_t last_used_frame = 0;
 
@@ -383,6 +436,12 @@ struct VKRenderTarget : public renderer::RenderTarget {
 
     VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &params);
     ~VKRenderTarget() override;
+
+    // The color image is only used by the scenes without a color surface and the mask by the scenes using it,
+    // so they are only created once needed.
+    // Both must be called while recording, outside of a render pass.
+    void ensure_color(vk::CommandBuffer cmd_buffer);
+    void ensure_mask();
 };
 
 struct VKFragmentProgram : public renderer::FragmentProgram {

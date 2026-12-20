@@ -26,9 +26,9 @@
 #include <module/module.h>
 
 #include <cpu/state.h>
+#include <kernel/memory.h>
 #include <kernel/state.h>
 #include <mem/functions.h>
-#include <modules/sysmem_state.h>
 #include <util/align.h>
 #include <util/log.h>
 #include <util/tracy.h>
@@ -79,7 +79,7 @@ static MemPerm ku_prot_to_memperm(uint32_t prot) {
 
 // kuKernelMemProtect — change memory protection on a range.
 // Uses add_protect for restrictive permissions (so fault handler can catch access),
-// and unprotect_inner to restore access.
+// and remove_protect to restore access.
 EXPORT(int, kuKernelMemProtect, Ptr<void> addr, SceSize len, uint32_t prot) {
     TRACY_FUNC(kuKernelMemProtect, addr, len, prot);
     if (!addr || len == 0)
@@ -97,7 +97,7 @@ EXPORT(int, kuKernelMemProtect, Ptr<void> addr, SceSize len, uint32_t prot) {
         });
     } else {
         // ReadWrite or more permissive — just unprotect
-        unprotect_inner(emuenv.mem, addr.address(), len);
+        remove_protect(emuenv.mem, addr.address(), len);
     }
 
     LOG_DEBUG("kuKernelMemProtect: addr={} len={} prot=0x{:02X} -> perm={}",
@@ -105,39 +105,27 @@ EXPORT(int, kuKernelMemProtect, Ptr<void> addr, SceSize len, uint32_t prot) {
     return 0;
 }
 
-// kuKernelMemReserve — reserve virtual address space.
-// On real Vita, this allocates virtual address space without physical backing.
-// In Vita3K, we allocate real memory immediately (no lazy allocation).
+// Makes a block of the type at the address addr holds, or anywhere in its partition for NULL, and
+// writes its base to addr
 EXPORT(SceUID, kuKernelMemReserve, Ptr<Ptr<void>> addr, SceSize size, SceKernelMemBlockType memBlockType) {
     TRACY_FUNC(kuKernelMemReserve, addr, size, memBlockType);
     if (!addr)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    const MemBlockTypeInfo *info = find_type_info(memBlockType);
+    if (!info)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK_TYPE);
 
     auto &mem = emuenv.mem;
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
-    const auto guard = std::lock_guard<std::mutex>(state->mutex);
-
-    Address requested_addr = (*addr.get(mem)).address();
-    Address allocated_addr;
-
-    if (requested_addr) {
-        allocated_addr = alloc_at(mem, requested_addr, size, "kubridge_reserve");
-    } else {
-        allocated_addr = alloc(mem, size, "kubridge_reserve");
-    }
-
-    if (!allocated_addr)
-        return RET_ERROR(SCE_KERNEL_ERROR_NO_MEMORY);
-
-    // Store the allocated address back
-    *addr.get(mem) = Ptr<void>(allocated_addr);
-
-    // Track it like any other memory block
-    const SceUID uid = add_block(*state, "kubridge_reserve", memBlockType, allocated_addr, size);
+    const auto block = reserve_block(mem, *state, "kubridge_reserve", *info, size, (*addr.get(mem)).address());
+    if (!block)
+        return RET_ERROR(block.error());
+    open_block(emuenv.kernel, *state, *block);
+    *addr.get(mem) = Ptr<void>((*block)->vbase);
 
     LOG_DEBUG("kuKernelMemReserve: addr=0x{:08X} size={} type=0x{:08X} uid=0x{:08X}",
-        allocated_addr, size, static_cast<uint32_t>(memBlockType), uid);
-    return uid;
+        (*block)->vbase, size, static_cast<uint32_t>(memBlockType), (*block)->uid);
+    return (*block)->uid;
 }
 
 // kuKernelMemCommit — commit physical pages to a reserved range.
@@ -164,7 +152,7 @@ EXPORT(int, kuKernelMemCommit, Ptr<void> addr, SceSize len, uint32_t prot, Ptr<K
             return abort_aware_fault_callback(fault_addr, write, va, len);
         });
     } else {
-        unprotect_inner(emuenv.mem, va, len);
+        remove_protect(emuenv.mem, va, len);
     }
 
     LOG_DEBUG("kuKernelMemCommit: addr={} len={} prot=0x{:02X} -> perm={}",

@@ -182,14 +182,13 @@ vk::PolygonMode translate_polygon_mode(SceGxmPolygonMode polygon_mode) {
     }
 }
 vk::CullModeFlags translate_cull_mode(SceGxmCullMode cull_mode) {
-    // In gxm, the font face is always counter clockwise
     switch (cull_mode) {
     case SCE_GXM_CULL_NONE:
         return vk::CullModeFlagBits::eNone;
     case SCE_GXM_CULL_CW:
-        return vk::CullModeFlagBits::eBack;
-    case SCE_GXM_CULL_CCW:
         return vk::CullModeFlagBits::eFront;
+    case SCE_GXM_CULL_CCW:
+        return vk::CullModeFlagBits::eBack;
     default:
         LOG_ERROR("Unknown cull mode {}", log_hex(cull_mode));
         return vk::CullModeFlagBits::eNone;
@@ -721,6 +720,7 @@ vk::ComponentMapping translate_swizzle(SceGxmTextureFormat format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_S8S8S8:
     case SCE_GXM_TEXTURE_BASE_FORMAT_F11F11F10:
     case SCE_GXM_TEXTURE_BASE_FORMAT_SE5M9M9M9:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_ETC1:
         return translate_swizzle3(static_cast<SceGxmTextureSwizzle3Mode>(swizzle));
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5:
@@ -881,6 +881,9 @@ vk::Format translate_format(SceGxmTextureBaseFormat base_format) {
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC7:
         return vk::Format::eBc7UnormBlock;
+
+    case SCE_GXM_TEXTURE_BASE_FORMAT_ETC1:
+        return vk::Format::eEtc2R8G8B8UnormBlock;
 
 #define ASTC_FMT(b_x, b_y)                              \
     case SCE_GXM_TEXTURE_BASE_FORMAT_ASTC##b_x##x##b_y: \

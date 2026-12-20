@@ -17,7 +17,7 @@
 
 #include "SceProcessmgr.h"
 
-#include <io/functions.h>
+#include <io/state.h>
 #include <kernel/state.h>
 #include <rtc/rtc.h>
 
@@ -46,47 +46,49 @@ struct VitaTimezone {
     int tz_dsttime;
 };
 
-using VitaTime = uint32_t;
-struct VitaTM {
-    int tm_sec;
-    int tm_min;
-    int tm_hour;
-    int tm_mday;
-    int tm_mon;
-    int tm_year;
-    int tm_wday;
-    int tm_yday;
-    int tm_isdst;
+struct SceKernelLibkernelAddresses {
+    SceSize size;
+    std::array<Address, LIBKERNEL_ADDRESS_COUNT> addresses;
 };
+static_assert(sizeof(SceKernelLibkernelAddresses) == 0x1C);
 
-static_assert(sizeof(VitaTM) == 36);
-static_assert(sizeof(VitaTM) <= sizeof(struct tm));
-
-struct SceLibkernelAddresses {
-    uint32_t size;
-    Ptr<void> sceKernelExitThread;
-    Ptr<void> sceKernelExitDeleteThread;
-    Ptr<void> _sceKernelExitCallback;
-    Ptr<void> field_0x10;
-    Ptr<void> field_0x14;
-    Ptr<void> field_0x18;
-};
-
-EXPORT(int, _sceKernelExitProcessForUser) {
-    TRACY_FUNC(_sceKernelExitProcessForUser);
-    return UNIMPLEMENTED();
+EXPORT(void, _sceKernelExitProcessForUser, SceInt32 status) {
+    TRACY_FUNC(_sceKernelExitProcessForUser, status);
+    emuenv.kernel.request_process_exit(status);
 }
 
-EXPORT(int, _sceKernelGetTimer5Reg, Ptr<uint64_t> *timer) {
-    TRACY_FUNC(_sceKernelGetTimer5Reg, timer);
-    *timer = alloc<uint64_t>(emuenv.mem, "timer5reg");
-    *(*timer).get(emuenv.mem) = rtc_get_ticks(emuenv.kernel.base_tick.tick);
+// Writes 0 as the timer registers address, so libkernel reads the process time with the Core calls.
+// A future improvement is a page the guest can't read, whose read faults return the live timer.
+EXPORT(SceInt32, _sceKernelGetTimer5Reg, Ptr<Address> registers) {
+    TRACY_FUNC(_sceKernelGetTimer5Reg, registers);
+    const Address none = 0;
+    if (!is_valid_addr_len(emuenv.mem, registers.address(), sizeof(none)) || !copy_to_guest(emuenv.mem, registers.address(), &none, sizeof(none)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     return SCE_KERNEL_OK;
 }
 
-EXPORT(int, _sceKernelRegisterLibkernelAddresses, SceLibkernelAddresses *addresses) {
+EXPORT(SceInt32, _sceKernelRegisterLibkernelAddresses, Ptr<const SceKernelLibkernelAddresses> addresses) {
     TRACY_FUNC(_sceKernelRegisterLibkernelAddresses, addresses);
-    return UNIMPLEMENTED();
+    SceKernelLibkernelAddresses given;
+    if (!copy_from_guest(emuenv.mem, &given, addresses.address(), sizeof(given)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (given.size != sizeof(SceKernelLibkernelAddresses))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    KernelState &kernel = emuenv.kernel;
+    const std::lock_guard<std::mutex> lock(kernel.mutex);
+    for (uint32_t which = 0; which < LIBKERNEL_ADDRESS_COUNT; which++) {
+        if (kernel.libkernel_addresses[which] || !given.addresses[which])
+            continue;
+        kernel.libkernel_addresses[which] = given.addresses[which];
+        if (which != LIBKERNEL_PROCESS_TIME_BASE)
+            continue;
+        const uint64_t start = kernel.process_start;
+        if (!is_valid_addr_len(emuenv.mem, given.addresses[which], sizeof(start)) || !copy_to_guest(emuenv.mem, given.addresses[which], &start, sizeof(start))) {
+            LOG_ERROR("The process time base {} is not mapped", log_hex(given.addresses[which]));
+            break;
+        }
+    }
+    return SCE_KERNEL_OK;
 }
 
 EXPORT(int, sceKernelCDialogSessionClose) {
@@ -127,19 +129,22 @@ EXPORT(Ptr<SceProcessParam>, sceKernelGetProcessParam, void *args) {
     return emuenv.kernel.process_param;
 }
 
-EXPORT(int, sceKernelGetProcessTimeCore) {
-    TRACY_FUNC(sceKernelGetProcessTimeCore);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelGetProcessTimeCore, Ptr<SceKernelSysClock> time) {
+    TRACY_FUNC(sceKernelGetProcessTimeCore, time);
+    const SceKernelSysClock now = emuenv.kernel.process_time();
+    if (!is_valid_addr_len(emuenv.mem, time.address(), sizeof(now)) || !copy_to_guest(emuenv.mem, time.address(), &now, sizeof(now)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return SCE_KERNEL_OK;
 }
 
-EXPORT(int, sceKernelGetProcessTimeLowCore) {
+EXPORT(SceUInt32, sceKernelGetProcessTimeLowCore) {
     TRACY_FUNC(sceKernelGetProcessTimeLowCore);
-    return UNIMPLEMENTED();
+    return static_cast<SceUInt32>(emuenv.kernel.process_time());
 }
 
-EXPORT(int, sceKernelGetProcessTimeWideCore) {
+EXPORT(SceUInt64, sceKernelGetProcessTimeWideCore) {
     TRACY_FUNC(sceKernelGetProcessTimeWideCore);
-    return UNIMPLEMENTED();
+    return emuenv.kernel.process_time();
 }
 
 EXPORT(int, sceKernelGetProcessTitleId, char *title_id, uint32_t len) {
@@ -150,24 +155,30 @@ EXPORT(int, sceKernelGetProcessTitleId, char *title_id, uint32_t len) {
     return 0;
 }
 
-EXPORT(int, sceKernelGetRemoteProcessTime) {
-    TRACY_FUNC(sceKernelGetRemoteProcessTime);
-    return UNIMPLEMENTED();
+// The process is looked up before the time is copied out, and pid 0 is the caller's process
+EXPORT(SceInt32, sceKernelGetRemoteProcessTime, SceUID pid, Ptr<SceKernelSysClock> time) {
+    TRACY_FUNC(sceKernelGetRemoteProcessTime, pid, time);
+    if (pid != 0 && pid != PROCESS_ID)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_PID);
+    const SceKernelSysClock now = emuenv.kernel.process_time();
+    if (!copy_to_guest(emuenv.mem, time.address(), &now, sizeof(now)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return SCE_KERNEL_OK;
 }
 
 EXPORT(int, sceKernelGetStderr) {
     TRACY_FUNC(sceKernelGetStderr);
-    return open_file(emuenv.io, "tty0:", SCE_O_WRONLY, emuenv.vita_fs_path, export_name);
+    return emuenv.io.stdio_fds[2];
 }
 
 EXPORT(int, sceKernelGetStdin) {
     TRACY_FUNC(sceKernelGetStdin);
-    return open_file(emuenv.io, "tty0:", SCE_O_RDONLY, emuenv.vita_fs_path, export_name);
+    return emuenv.io.stdio_fds[0];
 }
 
 EXPORT(int, sceKernelGetStdout) {
     TRACY_FUNC(sceKernelGetStdout);
-    return open_file(emuenv.io, "tty0:", SCE_O_WRONLY, emuenv.vita_fs_path, export_name);
+    return emuenv.io.stdio_fds[1];
 }
 
 EXPORT(int, sceKernelIsCDialogAvailable) {
@@ -182,7 +193,7 @@ EXPORT(int, sceKernelIsGameBudget) {
 
 EXPORT(VitaTime, sceKernelLibcClock) {
     TRACY_FUNC(sceKernelLibcClock);
-    return static_cast<VitaTime>(rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick);
+    return static_cast<VitaTime>(emuenv.kernel.process_time());
 }
 
 EXPORT(int, sceKernelLibcGettimeofday, VitaTimeval *timeAddr, VitaTimezone *tzAddr) {

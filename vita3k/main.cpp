@@ -165,13 +165,22 @@ int main(int argc, char *argv[]) {
         return InitConfigFailed;
     }
 
-    fs::create_directories(cfg.get_vita_fs_path());
-
     // The SDL frontend runs without Qt, so it needs no display server
     std::optional<QApplication> qt_app;
     if (cfg.frontend == Frontend::qt) {
         qt_app.emplace(argc, argv);
         gui::i18n::apply_ui_language(*qt_app, cfg.user_lang, emuenv.static_assets_path);
+    }
+
+    std::error_code vita_fs_err;
+    fs::create_directories(cfg.get_vita_fs_path(), vita_fs_err);
+    if (vita_fs_err) {
+        LOG_ERROR("Cannot create the VitaFS folder {}: {}", cfg.get_vita_fs_path(), vita_fs_err.message());
+        if (qt_app)
+            QMessageBox::critical(nullptr, "Error",
+                QString("Cannot create the emulator storage folder:\n%1\n\n%2\n\nSet pref-path in config.yml to a folder you can write to, or remove that line to use the default folder.")
+                    .arg(gui::utils::to_qt_path(cfg.get_vita_fs_path()), QString::fromStdString(vita_fs_err.message())));
+        return InitConfigFailed;
     }
 
 #ifdef _WIN32
@@ -276,7 +285,15 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         app::AppSessionController session(emuenv);
-        const int exit_code = sdl_frontend::run(emuenv, session, AppLaunchRequest{ .app_path = *emuenv.cfg.run_app_path });
+
+        const sdl_frontend::Hooks hooks{
+            .on_guide_button = [&] {
+                const bool is_paused = session.is_paused();
+                session.set_pause_reason(app::AppSessionPauseReason::User, !is_paused);
+            },
+        };
+
+        const int exit_code = sdl_frontend::run(emuenv, session, AppLaunchRequest{ .app_path = *emuenv.cfg.run_app_path }, hooks);
 #ifdef _WIN32
         CoUninitialize();
 #endif

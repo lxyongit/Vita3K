@@ -32,8 +32,10 @@ struct FeatureState;
 namespace renderer::gl {
 
 // Compile program.
-SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmRecordState &state, const FeatureState &features, const MemState &mem, bool shader_cache, bool spirv, bool maskupdate);
-void pre_compile_program(GLState &renderer, const ShadersHash &hashs);
+// Returns a null object when the program is not usable yet. When that happens, is_compiling
+// tells whether it is still being linked (retry later) or whether it failed for good.
+SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmRecordState &state, const FeatureState &features, const MemState &mem, bool shader_cache, bool spirv, bool maskupdate, bool *is_compiling = nullptr);
+void pre_compile_programs(GLState &renderer, const std::vector<ShadersHash> &hashes, bool spirv, const GLState::PrecompileProgress &on_progress);
 
 // Uniforms.
 bool set_uniform_buffer(GLContext &context, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, const uint8_t *data);
@@ -44,10 +46,12 @@ bool create(GLState &state, std::unique_ptr<RenderTarget> &rt, const SceGxmRende
 bool create(std::unique_ptr<FragmentProgram> &fp, GLState &state, const SceGxmProgram &program, const SceGxmBlendInfo *blend);
 bool create(std::unique_ptr<VertexProgram> &vp, GLState &state, const SceGxmProgram &program);
 void set_context(GLState &state, GLContext &ctx, const MemState &mem, const GLRenderTarget *rt, const FeatureState &features);
-void get_surface_data(GLState &renderer, GLContext &context, uint32_t *pixels, SceGxmColorSurface &surface);
+void queue_surface_data(GLState &renderer, GLContext &context, MemState &mem, SceGxmColorSurface &surface, const SceGxmNotification &vertex_notification, const SceGxmNotification &fragment_notification, bool watch_reads);
 void lookup_and_get_surface_data(GLState &renderer, MemState &mem, SceGxmColorSurface &surface);
+bool is_surface_read_by_cpu(GLState &renderer, MemState &mem, const SceGxmColorSurface &surface);
+bool is_amd_driver();
 void draw(GLState &renderer, GLContext &context, const FeatureState &features, SceGxmPrimitiveType type, SceGxmIndexFormat format,
-    void *indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config);
+    void *indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config, int32_t base_vertex);
 
 // State
 void sync_viewport_flat(const GLState &state, GLContext &context);
@@ -55,19 +59,22 @@ void sync_viewport_real(const GLState &state, GLContext &context, const float xO
     const float xScale, const float yScale, const float zScale);
 
 void sync_clipping(const GLState &state, GLContext &context);
-void sync_cull(const GxmRecordState &state);
-void sync_depth_func(const SceGxmDepthFunc func, const bool is_front);
-void sync_depth_write_enable(const SceGxmDepthWriteMode mode, const bool is_front);
-void sync_depth_data(const renderer::GxmRecordState &state);
+void sync_cull(GLContext &context, const GxmRecordState &state);
+void sync_depth_func(GLContext &context, const SceGxmDepthFunc func, const bool is_front);
+void sync_depth_write_enable(GLContext &context, const SceGxmDepthWriteMode mode, const bool is_front);
+void sync_depth_data(const GLState &renderer, const renderer::GxmRecordState &state);
 void sync_stencil_data(const renderer::GxmRecordState &state, const MemState &mem);
-void sync_stencil_func(const GxmStencilStateOp &state_op, const GxmStencilStateValues &state_vals, const MemState &mem, const bool is_back_stencil);
+void sync_depth_stencil_data(const GLState &renderer, const renderer::GxmRecordState &state);
+void sync_stencil_func(GLContext &context, const GxmRecordState &state, const bool is_back_stencil);
 void sync_mask(const GLState &state, GLContext &context, const MemState &mem);
-void sync_polygon_mode(const SceGxmPolygonMode mode, const bool front);
-void sync_point_line_width(const GLState &state, const std::uint32_t size, const bool front);
-void sync_depth_bias(const int factor, const int unit, const bool front);
-void sync_blending(const GxmRecordState &state, const MemState &mem);
+void sync_visibility_buffer(GLContext &context, Ptr<uint32_t> buffer, uint32_t stride);
+void sync_visibility_index(GLContext &context, bool enable, uint32_t index, bool is_increment);
+void sync_polygon_mode(GLContext &context, const SceGxmPolygonMode mode, const bool front);
+void sync_point_line_width(const GLState &state, GLContext &context, const std::uint32_t size, const bool front);
+void sync_depth_bias(GLState &state, GLContext &context, const int factor, const int unit, const bool front);
+void sync_blending(GLContext &context, const GxmRecordState &state, const FeatureState &features, const MemState &mem);
 void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t index, SceGxmTexture texture, const Config &config);
-void sync_vertex_streams_and_attributes(GLContext &context, GxmRecordState &state, const MemState &mem);
+void sync_vertex_streams_and_attributes(const GLState &renderer, GLContext &context, GxmRecordState &state, const MemState &mem);
 void bind_fundamental(GLContext &context);
 void clear_previous_uniform_storage(GLContext &context);
 

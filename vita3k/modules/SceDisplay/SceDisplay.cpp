@@ -28,27 +28,18 @@
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceDisplay);
 
-static int display_wait(EmuEnvState &emuenv, SceUID thread_id, int vcount, const bool is_since_setbuf, const bool is_cb) {
-    const auto &thread = emuenv.kernel.get_thread(thread_id);
-    if (is_cb)
-        thread->process_callbacks();
+static SceInt32 display_wait(EmuEnvState &emuenv, SceUID thread_id, SceUInt32 vcount, const bool is_since_setbuf, const bool is_cb) {
+    // A wait takes 1 to 0xFFFF vblanks
+    if (vcount < 1 || vcount > 0xFFFF)
+        return SCE_DISPLAY_ERROR_INVALID_VALUE;
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
-    if (emuenv.display.fps_hack)
-        // a game can use a vcount of 2 to render as 30fps
-        // thus doing this can allow some games to run at 60fps
-        vcount = 1;
-
-    uint64_t target_vcount;
-    if (is_since_setbuf) {
-        target_vcount = emuenv.display.last_setframe_vblank_count + vcount;
-    } else {
-        // the wait is considered starting from the last time the thread resumed
-        // from a vblank wait (sceDisplayWait...) and not from the time this function was called
-        // but we still need to wait at least for one vblank
-        target_vcount = thread->next_display_wait(emuenv.display.vblank_count + 1, vcount);
-    }
-
-    wait_vblank(emuenv.display, thread, target_vcount, is_cb);
+    // A wait for the set framebuffer ends vcount - 1 vblanks after the one the framebuffer is shown from
+    const SceInt32 result = is_since_setbuf
+        ? wait_until_vblank(emuenv, *thread, emuenv.display.last_setframe_vblank_count + vcount - 1, is_cb)
+        : wait_vblank_start(emuenv, *thread, vcount, is_cb);
+    if (result < 0)
+        return result;
 
     if (emuenv.display.abort.load())
         return SCE_DISPLAY_ERROR_NO_PIXEL_DATA;
@@ -58,7 +49,9 @@ static int display_wait(EmuEnvState &emuenv, SceUID thread_id, int vcount, const
 
 EXPORT(SceInt32, _sceDisplayGetFrameBuf, SceDisplayFrameBuf *pFrameBuf, SceDisplaySetBufSync sync, uint32_t *pFrameBuf_size) {
     TRACY_FUNC(_sceDisplayGetFrameBuf, pFrameBuf, sync, pFrameBuf_size);
-    if (pFrameBuf->size != sizeof(SceDisplayFrameBuf) && pFrameBuf->size != sizeof(SceDisplayFrameBuf2))
+    if (!pFrameBuf)
+        return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_ADDR);
+    if (pFrameBuf->size != sizeof(SceDisplayFrameBuf) && pFrameBuf->size != sizeof(SceDisplayFrameBufExt))
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_VALUE);
     else if (sync != SCE_DISPLAY_SETBUF_NEXTFRAME && sync != SCE_DISPLAY_SETBUF_IMMEDIATE)
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_UPDATETIMING);
@@ -66,7 +59,7 @@ EXPORT(SceInt32, _sceDisplayGetFrameBuf, SceDisplayFrameBuf *pFrameBuf, SceDispl
     const std::lock_guard<std::mutex> guard(emuenv.display.display_info_mutex);
 
     // ignore value of sync in GetFrameBuf
-    DisplayFrameInfo *info = &emuenv.display.sce_frame;
+    const DisplayFrameInfo *info = &emuenv.display.next_rendered_frame;
 
     pFrameBuf->base = info->base;
     pFrameBuf->pitch = info->pitch;
@@ -90,7 +83,7 @@ EXPORT(SceInt32, _sceDisplayGetMaximumFrameBufResolution, SceInt32 *width, SceIn
         *width = 1920;
         *height = 1088;
     } else {
-        // PSVita does this exact same check
+        // Only these high resolution titles get the 1280 by 725 framebuffer
         auto &title_id = emuenv.io.title_id;
         bool cond = (title_id == "PCSG80001")
             || (title_id == "PCSG80007")
@@ -100,12 +93,11 @@ EXPORT(SceInt32, _sceDisplayGetMaximumFrameBufResolution, SceInt32 *width, SceIn
             || (title_id == "PCSG00321")
             || (title_id == "PCSH00059");
         if (cond) {
-            *width = 960;
-            *height = 544;
-
-        } else {
             *width = 1280;
             *height = 725;
+        } else {
+            *width = 960;
+            *height = 544;
         }
     }
     return 0;
@@ -116,27 +108,51 @@ EXPORT(int, _sceDisplayGetResolutionInfoInternal) {
     return UNIMPLEMENTED();
 }
 
+// Tells if a frame of this size can be sent to the display. By default these are the sizes the main display
+// shows: the 1280 wide sizes are the ones the high resolution titles get, and the 1088 high ones need PS TV mode.
+// With the Stretch the Display Area option the other sizes are accepted too, so that a patch can make an app
+// send a frame with another aspect ratio, for example a 1280x544 one for a 21:9 screen.
+static bool is_display_resolution(EmuEnvState &emuenv, SceUInt32 width, SceUInt32 height) {
+    if (emuenv.cfg.current_config.stretch_the_display_area) {
+        // Only empty and too large frames are refused. The limit keeps the size calculations below in 32 bits
+        // and the frame within what the renderers can handle. The Vulkan renderer leaves a frame larger than the
+        // device image limit black.
+        constexpr SceUInt32 MAX_STRETCH_DIMENSION = 8192;
+        return width != 0 && height != 0 && width <= MAX_STRETCH_DIMENSION && height <= MAX_STRETCH_DIMENSION;
+    }
+    if ((width == 480 && height == 272) || (width == 640 && height == 368) || (width == 720 && height == 408) || (width == 704 && height == 488) || (width == 960 && height == 544))
+        return true;
+    if (width == 1280 && (height == 725 || height == 736))
+        return true;
+    return emuenv.cfg.pstv_mode && height == 1088 && (width == 1440 || width == 1920);
+}
+
 EXPORT(SceInt32, _sceDisplaySetFrameBuf, const SceDisplayFrameBuf *pFrameBuf, SceDisplaySetBufSync sync, uint32_t *pFrameBuf_size) {
     TRACY_FUNC(_sceDisplaySetFrameBuf, pFrameBuf, sync, pFrameBuf_size);
+    if (sync != SCE_DISPLAY_SETBUF_NEXTFRAME && sync != SCE_DISPLAY_SETBUF_IMMEDIATE)
+        return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_UPDATETIMING);
     if (!pFrameBuf)
         return SCE_DISPLAY_ERROR_OK;
-    if (pFrameBuf->size != sizeof(SceDisplayFrameBuf) && pFrameBuf->size != sizeof(SceDisplayFrameBuf2)) {
+    if (pFrameBuf->size != sizeof(SceDisplayFrameBuf) && pFrameBuf->size != sizeof(SceDisplayFrameBufExt))
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_VALUE);
-    }
-    if (!pFrameBuf->base) {
+    // The base must be set and 256 byte aligned
+    if (!pFrameBuf->base || pFrameBuf->base.address() % 0x100)
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_ADDR);
-    }
-    if (pFrameBuf->pitch < pFrameBuf->width) {
+    if (pFrameBuf->pitch % 64)
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_PITCH);
-    }
-    if (pFrameBuf->pixelformat != SCE_DISPLAY_PIXELFORMAT_A8B8G8R8) {
+    // A user caller sets the A8B8G8R8 or the A2B10G10R10 format, each with or without bit 0x8000
+    // TODO: the renderers upload a frame with no GXM surface as A8B8G8R8, so an A2B10G10R10 one shows wrong colors
+    if ((pFrameBuf->pixelformat & ~0x8000U) != SCE_DISPLAY_PIXELFORMAT_A8B8G8R8 && (pFrameBuf->pixelformat & ~0x8000U) != SCE_DISPLAY_PIXELFORMAT_A2B10G10R10)
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_PIXELFORMAT);
-    }
-    if (sync != SCE_DISPLAY_SETBUF_NEXTFRAME && sync != SCE_DISPLAY_SETBUF_IMMEDIATE) {
-        return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_UPDATETIMING);
-    }
-    if ((pFrameBuf->width < 480) || (pFrameBuf->height < 272) || (pFrameBuf->pitch < 480))
+    if (!is_display_resolution(emuenv, pFrameBuf->width, pFrameBuf->height))
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_RESOLUTION);
+    // At most 511 pixels of row padding
+    if (pFrameBuf->width > pFrameBuf->pitch || pFrameBuf->pitch - pFrameBuf->width >= 512)
+        return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_PITCH);
+    // The display takes the physical address of the framebuffer after the other checks, which faults
+    // for memory that isn't mapped
+    if (!is_valid_addr_len(emuenv.mem, pFrameBuf->base.address(), pFrameBuf->pitch * pFrameBuf->height * 4))
+        return RET_ERROR(SCE_KERNEL_ERROR_VA2PA_FAULT);
 
     if (sync == SCE_DISPLAY_SETBUF_IMMEDIATE) {
         // we are supposed to swap the displayed buffer in the middle of the frame
@@ -144,16 +160,13 @@ EXPORT(SceInt32, _sceDisplaySetFrameBuf, const SceDisplayFrameBuf *pFrameBuf, Sc
         STUBBED("SCE_DISPLAY_SETBUF_IMMEDIATE is not supported");
     }
 
-    DisplayFrameInfo &info = emuenv.display.sce_frame;
-
+    DisplayFrameInfo info;
     info.base = pFrameBuf->base;
     info.pitch = pFrameBuf->pitch;
     info.pixelformat = pFrameBuf->pixelformat;
     info.image_size.x = pFrameBuf->width;
     info.image_size.y = pFrameBuf->height;
-    update_prediction(emuenv, info);
-
-    emuenv.display.last_setframe_vblank_count = emuenv.display.vblank_count.load();
+    set_next_rendered_frame(emuenv, info, sync == SCE_DISPLAY_SETBUF_NEXTFRAME);
     emuenv.frame_count++;
 
 #ifdef TRACY_ENABLE
@@ -180,13 +193,15 @@ EXPORT(int, sceDisplayGetPrimaryHead) {
 
 EXPORT(SceInt32, sceDisplayGetRefreshRate, float *pFps) {
     TRACY_FUNC(sceDisplayGetRefreshRate, pFps);
+    if (!pFps)
+        return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_ADDR);
     *pFps = 59.94005f;
     return 0;
 }
 
 EXPORT(SceInt32, sceDisplayGetVcount) {
     TRACY_FUNC(sceDisplayGetVcount);
-    return static_cast<SceInt32>(emuenv.display.vblank_count.load()) & 0xFFFF;
+    return static_cast<SceInt32>(emuenv.display.vcount_60hz.load()) & 0xFFFF;
 }
 
 EXPORT(int, sceDisplayGetVcountInternal) {
@@ -197,25 +212,28 @@ EXPORT(int, sceDisplayGetVcountInternal) {
 EXPORT(SceInt32, sceDisplayRegisterVblankStartCallback, SceUID uid) {
     TRACY_FUNC(sceDisplayRegisterVblankStartCallback, uid);
 
-    const auto cb = emuenv.kernel.objects.find<Callback>(uid);
-    if (!cb)
+    CallbackRef callback = emuenv.kernel.objects.find<Callback>(uid);
+    if (!callback)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_CALLBACK_ID);
+
+    const SimpleEventRef event = emuenv.kernel.kernel_objects.find<SimpleEvent>(emuenv.display.vblank_event);
+    if (!event)
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_VALUE);
-
-    std::lock_guard<std::mutex> guard(emuenv.display.mutex);
-    emuenv.display.vblank_callbacks[uid] = cb;
-
-    return 0;
+    return event->register_callback(emuenv.kernel, std::move(callback), SCE_UID_INVALID_UID);
 }
 
 EXPORT(SceInt32, sceDisplayUnregisterVblankStartCallback, SceUID uid) {
     TRACY_FUNC(sceDisplayUnregisterVblankStartCallback, uid);
-    if (!emuenv.display.vblank_callbacks.contains(uid))
+    // A UID of any class passes, one that names no object does not
+    if (!emuenv.kernel.objects.find(uid))
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_CALLBACK_ID);
+
+    const SimpleEventRef event = emuenv.kernel.kernel_objects.find<SimpleEvent>(emuenv.display.vblank_event);
+    if (!event)
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_VALUE);
-
-    std::lock_guard<std::mutex> guard(emuenv.display.mutex);
-    emuenv.display.vblank_callbacks.erase(uid);
-
-    return 0;
+    if (const SceInt32 error = event->unregister_callback(uid))
+        return RET_ERROR(error);
+    return SCE_KERNEL_OK;
 }
 
 EXPORT(SceInt32, sceDisplayWaitSetFrameBuf) {
@@ -230,12 +248,12 @@ EXPORT(SceInt32, sceDisplayWaitSetFrameBufCB) {
 
 EXPORT(SceInt32, sceDisplayWaitSetFrameBufMulti, SceUInt vcount) {
     TRACY_FUNC(sceDisplayWaitSetFrameBufMulti, vcount);
-    return display_wait(emuenv, thread_id, static_cast<int>(vcount), true, false);
+    return display_wait(emuenv, thread_id, vcount, true, false);
 }
 
 EXPORT(SceInt32, sceDisplayWaitSetFrameBufMultiCB, SceUInt vcount) {
     TRACY_FUNC(sceDisplayWaitSetFrameBufMultiCB, vcount);
-    return display_wait(emuenv, thread_id, static_cast<int>(vcount), true, true);
+    return display_wait(emuenv, thread_id, vcount, true, true);
 }
 
 EXPORT(SceInt32, sceDisplayWaitVblankStart) {
@@ -250,10 +268,10 @@ EXPORT(SceInt32, sceDisplayWaitVblankStartCB) {
 
 EXPORT(SceInt32, sceDisplayWaitVblankStartMulti, SceUInt vcount) {
     TRACY_FUNC(sceDisplayWaitVblankStartMulti, vcount);
-    return display_wait(emuenv, thread_id, static_cast<int>(vcount), false, false);
+    return display_wait(emuenv, thread_id, vcount, false, false);
 }
 
 EXPORT(SceInt32, sceDisplayWaitVblankStartMultiCB, SceUInt vcount) {
     TRACY_FUNC(sceDisplayWaitVblankStartMultiCB, vcount);
-    return display_wait(emuenv, thread_id, static_cast<int>(vcount), false, true);
+    return display_wait(emuenv, thread_id, vcount, false, true);
 }

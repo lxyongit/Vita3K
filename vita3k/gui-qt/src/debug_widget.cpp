@@ -214,6 +214,8 @@ static QString thread_status_string(ThreadStatus status) {
     switch (status) {
     case ThreadStatus::running:
         return QStringLiteral("Running");
+    case ThreadStatus::ready:
+        return QStringLiteral("Ready");
     case ThreadStatus::waiting:
         return QStringLiteral("Waiting");
     case ThreadStatus::dormant:
@@ -232,8 +234,8 @@ static QString owner_string(KernelState &kernel, SceUID owner_id) {
     if (!owner_id)
         return DebugWidget::tr("not owned");
     const QString uid = QStringLiteral("0x%1").arg(owner_id, 8, 16, QLatin1Char('0')).toUpper();
-    const ThreadStatePtr owner = kernel.get_thread(owner_id);
-    return owner ? QStringLiteral("%1 (%2)").arg(QString::fromStdString(owner->name), uid) : uid;
+    const ThreadStateRef owner = kernel.get_thread(owner_id);
+    return owner ? QStringLiteral("%1 (%2)").arg(QString::fromUtf8(owner->name), uid) : uid;
 }
 
 void DebugWidget::refresh_threads() {
@@ -245,22 +247,22 @@ void DebugWidget::refresh_threads() {
         auto *item = new QTreeWidgetItem(m_threads_tree);
         item->setData(0, Qt::UserRole, static_cast<uint>(id));
         item->setText(0, QStringLiteral("0x%1").arg(id, 8, 16, QLatin1Char('0')).toUpper());
-        item->setText(1, QString::fromStdString(th->name));
+        item->setText(1, QString::fromUtf8(th->name));
         item->setText(2, thread_status_string(th->get_status()));
-        item->setText(3, QStringLiteral("0x%1").arg(th->stack.get(), 8, 16, QLatin1Char('0')).toUpper());
+        item->setText(3, QStringLiteral("0x%1").arg(th->info().stack.address(), 8, 16, QLatin1Char('0')).toUpper());
     }
 }
 
 void DebugWidget::refresh_mutexes() {
     m_mutexes_tree->clear();
 
-    emuenv.kernel.objects.for_each<HeavyMutex>([&](const HeavyMutex &mutex) {
+    emuenv.kernel.objects.for_each<Mutex>([&](const Mutex &mutex) {
         SceKernelMutexInfo info;
         if (mutex.info(info) != SCE_KERNEL_OK)
             return;
         auto *item = new QTreeWidgetItem(m_mutexes_tree);
         item->setText(0, QStringLiteral("0x%1").arg(mutex.uid, 8, 16, QLatin1Char('0')).toUpper());
-        item->setText(1, QString::fromStdString(mutex.name));
+        item->setText(1, QString::fromUtf8(mutex.name));
         item->setText(2, QString::number(info.currentCount));
         item->setText(3, QString::number(mutex.attr));
         item->setText(4, QString::number(info.numWaitThreads));
@@ -273,15 +275,18 @@ void DebugWidget::refresh_lw_mutexes() {
 
     emuenv.kernel.objects.for_each<LwMutex>([&](const LwMutex &mutex) {
         SceKernelLwMutexInfo info;
-        if (mutex.info(info) != SCE_KERNEL_OK)
+        // A mutex whose work area can't be read stays listed, without a count and an owner
+        const SceInt32 result = mutex.info(emuenv.mem, info);
+        if (result != SCE_KERNEL_OK && result != SCE_KERNEL_ERROR_LW_MUTEX_CAN_NOT_ACCESS)
             return;
         auto *item = new QTreeWidgetItem(m_lw_mutexes_tree);
         item->setText(0, QStringLiteral("0x%1").arg(mutex.uid, 8, 16, QLatin1Char('0')).toUpper());
-        item->setText(1, QString::fromStdString(mutex.name));
-        item->setText(2, QString::number(info.currentCount));
+        item->setText(1, QString::fromUtf8(mutex.name));
+        const bool readable = result == SCE_KERNEL_OK;
+        item->setText(2, readable ? QString::number(info.currentCount) : tr("unavailable"));
         item->setText(3, QString::number(mutex.attr));
         item->setText(4, QString::number(info.numWaitThreads));
-        item->setText(5, owner_string(emuenv.kernel, info.currentOwnerId));
+        item->setText(5, readable ? owner_string(emuenv.kernel, info.currentOwnerId) : tr("unavailable"));
     });
 }
 
@@ -291,7 +296,7 @@ void DebugWidget::refresh_condvars() {
     emuenv.kernel.objects.for_each<HeavyCond>([&](const Condvar &cv) {
         auto *item = new QTreeWidgetItem(m_condvars_tree);
         item->setText(0, QStringLiteral("0x%1").arg(cv.uid, 8, 16, QLatin1Char('0')).toUpper());
-        item->setText(1, QString::fromStdString(cv.name));
+        item->setText(1, QString::fromUtf8(cv.name));
         item->setText(2, QString::number(cv.attr));
         item->setText(3, QString::number(cv.num_waiters()));
     });
@@ -303,7 +308,7 @@ void DebugWidget::refresh_lw_condvars() {
     emuenv.kernel.objects.for_each<LwCond>([&](const Condvar &cv) {
         auto *item = new QTreeWidgetItem(m_lw_condvars_tree);
         item->setText(0, QStringLiteral("0x%1").arg(cv.uid, 8, 16, QLatin1Char('0')).toUpper());
-        item->setText(1, QString::fromStdString(cv.name));
+        item->setText(1, QString::fromUtf8(cv.name));
         item->setText(2, QString::number(cv.attr));
         item->setText(3, QString::number(cv.num_waiters()));
     });
@@ -318,7 +323,7 @@ void DebugWidget::refresh_semaphores() {
             return;
         auto *item = new QTreeWidgetItem(m_semaphores_tree);
         item->setText(0, QStringLiteral("0x%1").arg(sema.uid, 8, 16, QLatin1Char('0')).toUpper());
-        item->setText(1, QString::fromStdString(sema.name));
+        item->setText(1, QString::fromUtf8(sema.name));
         item->setText(2, QStringLiteral("%1 / %2").arg(info.currentCount).arg(info.maxCount));
         item->setText(3, QString::number(info.maxCount));
         item->setText(4, QString::number(info.numWaitThreads));
@@ -334,7 +339,7 @@ void DebugWidget::refresh_event_flags() {
             return;
         auto *item = new QTreeWidgetItem(m_event_flags_tree);
         item->setText(0, QStringLiteral("0x%1").arg(ef.uid, 8, 16, QLatin1Char('0')).toUpper());
-        item->setText(1, QString::fromStdString(ef.name));
+        item->setText(1, QString::fromUtf8(ef.name));
         item->setText(2, QStringLiteral("0x%1").arg(static_cast<uint>(info.currentPattern), 8, 16, QLatin1Char('0')).toUpper());
         item->setText(3, QString::number(ef.attr));
         item->setText(4, QString::number(info.numWaitThreads));
@@ -349,20 +354,20 @@ static const QStringList alloc_blacklist = {
 void DebugWidget::refresh_allocations() {
     m_allocations_tree->clear();
 
-    const std::lock_guard<std::mutex> lock(emuenv.mem.generation_mutex);
-
-    for (const auto &[page_num, page_name] : emuenv.mem.page_name_map) {
-        if (alloc_blacklist.contains(QString::fromStdString(page_name)))
+    MemAllocation allocation;
+    for (uint64_t from = 0; from <= UINT32_MAX && next_allocation(emuenv.mem, static_cast<Address>(from), allocation); from = static_cast<uint64_t>(allocation.address) + allocation.size) {
+        const QString name = QString::fromStdString(allocation.name);
+        if (alloc_blacklist.contains(name))
             continue;
 
-        const auto &page = emuenv.mem.alloc_table[page_num];
-
+        const uint page_num = allocation.address / KiB(4);
+        const uint page_count = allocation.size / KiB(4);
         auto *item = new QTreeWidgetItem(m_allocations_tree);
         item->setText(0, QString::number(page_num));
-        item->setText(1, QString::fromStdString(page_name));
-        item->setText(2, QStringLiteral("0x%1 - 0x%2").arg(static_cast<uint>(page_num * KiB(4)), 8, 16, QLatin1Char('0')).arg(static_cast<uint>((page_num + page.size) * KiB(4)), 8, 16, QLatin1Char('0')).toUpper());
-        item->setText(3, QString::number(page.size * 4));
-        item->setText(4, QString::number(page.size));
+        item->setText(1, name);
+        item->setText(2, QStringLiteral("0x%1 - 0x%2").arg(allocation.address, 8, 16, QLatin1Char('0')).arg(static_cast<quint64>(allocation.address) + allocation.size, 8, 16, QLatin1Char('0')).toUpper());
+        item->setText(3, QString::number(page_count * 4));
+        item->setText(4, QString::number(page_count));
     }
 }
 
@@ -371,7 +376,7 @@ void DebugWidget::on_thread_double_clicked(QTreeWidgetItem *item, int /*column*/
         return;
 
     const SceUID thread_id = static_cast<SceUID>(item->data(0, Qt::UserRole).toUInt());
-    ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
     if (!thread) {
         QMessageBox::warning(this, tr("Thread Not Found"),
             tr("Thread 0x%1 no longer exists.").arg(thread_id, 8, 16, QLatin1Char('0')));
@@ -386,7 +391,7 @@ void DebugWidget::on_thread_double_clicked(QTreeWidgetItem *item, int /*column*/
 
     auto *dlg = new QDialog(this);
     dlg->setWindowTitle(tr("Thread: %1 (0x%2)")
-            .arg(QString::fromStdString(thread->name))
+            .arg(QString::fromUtf8(thread->name))
             .arg(thread_id, 8, 16, QLatin1Char('0')));
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     dlg->setMinimumSize(420, 480);
@@ -400,7 +405,7 @@ void DebugWidget::on_thread_double_clicked(QTreeWidgetItem *item, int /*column*/
         return QStringLiteral("0x%1").arg(val, 8, 16, QLatin1Char('0')).toUpper();
     };
 
-    form->addRow(tr("Name:"), new QLabel(QString::fromStdString(thread->name), dlg));
+    form->addRow(tr("Name:"), new QLabel(QString::fromUtf8(thread->name), dlg));
     form->addRow(tr("Status:"), new QLabel(thread_status_string(thread->get_status()), dlg));
     form->addRow(tr("PC:"), new QLabel(make_hex(pc), dlg));
     form->addRow(tr("SP:"), new QLabel(make_hex(sp), dlg));
